@@ -1,3 +1,5 @@
+sudo apt update
+sudo apt install unzip -y
 sudo mkdir -p /complie /tmp/complie_tmp
 curl -fsSL "https://github.com/kodluyo/complie/archive/refs/heads/master.zip" -o /tmp/complie.zip
 sudo unzip -oq /tmp/complie.zip -d /tmp/complie_tmp
