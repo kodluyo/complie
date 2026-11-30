@@ -9,7 +9,8 @@ ARCHIVE_NAME="go${GO_VERSION}.linux-amd64.tar.gz"
 DOWNLOAD_URL="https://go.dev/dl/${ARCHIVE_NAME}"
 
 # Değişkenler
-INSTALL_DIR="/complie/files/go/${GO_VERSION}"
+BASE_FILES_DIR="/app/.files"
+INSTALL_DIR="${BASE_FILES_DIR}/go/${GO_VERSION}"
 LINK_PATH="/complie/go${GO_VERSION}"
 PROFILE="$HOME/.profile"
 
@@ -17,8 +18,8 @@ PROFILE="$HOME/.profile"
 apt update
 apt install -y git wget
 
-# Klasörleri oluştur
-mkdir -p "/complie/files/go"
+# Klasörleri oluştur (/app ve /app/.files yoksa hata vermeden oluşturur)
+mkdir -p "${BASE_FILES_DIR}/go"
 
 # İndirme ve Ayıklama
 echo "Downloading Go ${GO_VERSION}..."
@@ -39,7 +40,7 @@ echo "Creating symlink at ${LINK_PATH}..."
 rm -f "${LINK_PATH}"
 ln -s "${INSTALL_DIR}/bin/go" "${LINK_PATH}"
 
-ln -s "${INSTALL_DIR}/bin/go" "/complie/go"
+ln -sf "${INSTALL_DIR}/bin/go" "/complie/go"
 
 # Geçici dosyayı temizle
 rm -f "${ARCHIVE_NAME}"

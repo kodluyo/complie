@@ -38,7 +38,8 @@ sh /complie/lib/message.sh light "NODEJS ${RESOLVED_VERSION}"
 
 FILE="node-${DIST_VERSION}-linux-x64"
 URL="https://nodejs.org/dist/${DIST_VERSION}/${FILE}.tar.xz"
-INSTALL_DIR="/complie/files/node/${RESOLVED_VERSION}"
+BASE_FILES_DIR="/app/.files"
+INSTALL_DIR="${BASE_FILES_DIR}/node/${RESOLVED_VERSION}"
 TMP_ARCHIVE="/tmp/node-${RESOLVED_VERSION}.tar.xz"
 
 VERSION_NODE_LINK="/complie/node${RESOLVED_VERSION}"
