@@ -36,30 +36,30 @@ resolve_output_name() {
     echo "$(basename "$PWD")"
   fi
 }
+
 resolve_build_dir() {
   local pwd_path="${PWD%/}"
 
   case "$pwd_path" in
     ""|"/")
-      echo "/build"
+      echo "/app"
       ;;
     /test/x/*)
-      # /test/x/example.com -> /build/test/example.com
+      # /test/x/example.com -> /app/test/example.com
       local rel="${pwd_path#/test/x/}"
-      echo "/build/test/${rel}"
+      echo "/app/test/${rel}"
       ;;
     /*)
-      # İlk dizin adını doğrudan /build/<ilk_dizin> olarak kullanır
+      # İlk dizin adını doğrudan /app/<ilk_dizin> olarak kullanır
       local rest="${pwd_path#/}"
       local top_dir="${rest%%/*}"
-      echo "/build/${top_dir}"
+      echo "/app/${top_dir}"
       ;;
     *)
-      echo "/build/${pwd_path}"
+      echo "/app/${pwd_path}"
       ;;
   esac
 }
-
 
 if [ -f "main.go" ]; then
   echo "[.] Golang Found"
