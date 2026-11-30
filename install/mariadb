@@ -1,6 +1,6 @@
 #!/bin/bash
 
-sh /app/lib/message.sh light "MARIA DB"
+sh /complie/lib/message.sh light "MARIA DB"
 
 export DEBIAN_FRONTEND=noninteractive
 

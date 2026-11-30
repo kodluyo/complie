@@ -34,16 +34,16 @@ resolve_node_version() {
 RESOLVED_VERSION="$(resolve_node_version "$CLEAN_VERSION")"
 DIST_VERSION="v${RESOLVED_VERSION}"
 
-sh /app/lib/message.sh light "NODEJS ${RESOLVED_VERSION}"
+sh /complie/lib/message.sh light "NODEJS ${RESOLVED_VERSION}"
 
 FILE="node-${DIST_VERSION}-linux-x64"
 URL="https://nodejs.org/dist/${DIST_VERSION}/${FILE}.tar.xz"
-INSTALL_DIR="/app/files/node/${RESOLVED_VERSION}"
+INSTALL_DIR="/complie/files/node/${RESOLVED_VERSION}"
 TMP_ARCHIVE="/tmp/node-${RESOLVED_VERSION}.tar.xz"
 
-VERSION_NODE_LINK="/app/node${RESOLVED_VERSION}"
-ACTIVE_NODE_LINK="/app/node"
-ACTIVE_NPM_LINK="/app/npm"
+VERSION_NODE_LINK="/complie/node${RESOLVED_VERSION}"
+ACTIVE_NODE_LINK="/complie/node"
+ACTIVE_NPM_LINK="/complie/npm"
 
 echo "📥 Downloading Node.js ${RESOLVED_VERSION}..."
 curl -fsSL "$URL" -o "$TMP_ARCHIVE"
@@ -58,7 +58,7 @@ rm -f "$TMP_ARCHIVE"
 
 # Kurulan paketten gerçek npm sürümünü al (PATH'e yeni node bin dizinini ekleyerek)
 NPM_VERSION="$(PATH="${INSTALL_DIR}/bin:$PATH" "${INSTALL_DIR}/bin/npm" -v)"
-VERSION_NPM_LINK="/app/npm${NPM_VERSION}"
+VERSION_NPM_LINK="/complie/npm${NPM_VERSION}"
 
 relink() {
   local target="$1"

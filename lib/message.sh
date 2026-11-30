@@ -1,12 +1,12 @@
 #!/bin/sh
 
 # Kullanım:
-# sh /app/lib/message.sh info "CERTBOT SSL"
-# sh /app/lib/message.sh success "İşlem Başarıyla Tamamlandı"
-# sh /app/lib/message.sh alert "Bir Hata Oluştu"
-# sh /app/lib/message.sh light "Dikkat Edilmesi Gereken Bilgi"
+# sh /complie/lib/message.sh info "CERTBOT SSL"
+# sh /complie/lib/message.sh success "İşlem Başarıyla Tamamlandı"
+# sh /complie/lib/message.sh alert "Bir Hata Oluştu"
+# sh /complie/lib/message.sh light "Dikkat Edilmesi Gereken Bilgi"
 # veya tek parametreyle (varsayılan info):
-# sh /app/lib/message.sh "Deneme Naber"
+# sh /complie/lib/message.sh "Deneme Naber"
 
 if [ $# -eq 1 ]; then
     TUR="info"

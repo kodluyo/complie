@@ -3,10 +3,10 @@
 # Parametre olarak sürüm al (örnek: 8.5, 8.4, 8.3), verilmezse varsayılan 8.5 kullan
 PHP_VERSION="${1:-8.5}"
 
-sh /app/lib/message.sh light "PHP $PHP_VERSION"
+sh /complie/lib/message.sh light "PHP $PHP_VERSION"
 
-INSTALL_DIR="/app/files/php/${PHP_VERSION}"
-LINK_PATH="/app/php${PHP_VERSION}"
+INSTALL_DIR="/complie/files/php/${PHP_VERSION}"
+LINK_PATH="/complie/php${PHP_VERSION}"
 
 export DEBIAN_FRONTEND=noninteractive
 
@@ -39,14 +39,14 @@ fi
 mkdir -p "${INSTALL_DIR}/bin"
 ln -sf "${PHP_BIN}" "${INSTALL_DIR}/bin/php"
 
-rm -f "${LINK_PATH}" "/app/php"
+rm -f "${LINK_PATH}" "/complie/php"
 ln -s "${INSTALL_DIR}/bin/php" "${LINK_PATH}"
-ln -s "${INSTALL_DIR}/bin/php" "/app/php"
+ln -s "${INSTALL_DIR}/bin/php" "/complie/php"
 
-chmod +x "${LINK_PATH}" "/app/php"
+chmod +x "${LINK_PATH}" "/complie/php"
 
 echo "==========================================="
-sh /app/lib/message.sh success "Kurulum Tamamlandı php $PHP_VERSION"
+sh /complie/lib/message.sh success "Kurulum Tamamlandı php $PHP_VERSION"
 echo "Sürüm:   ${PHP_VERSION}"
 echo "Hedef:   ${INSTALL_DIR}"
 echo "Kısayol: ${LINK_PATH}"

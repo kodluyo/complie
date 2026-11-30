@@ -1,4 +1,4 @@
 #!/bin/bash
-sh /app/lib/message.sh light "HTTP"
-cd /app/source/http
-sudo /app/build
+sh /complie/lib/message.sh light "HTTP"
+cd /complie/source/http
+sudo /complie/build

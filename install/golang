@@ -3,14 +3,14 @@
 # Parametre olarak sürüm al, verilmezse varsayılan 1.27.4 kullan
 GO_VERSION="${1:-1.27.4}"
 
-sh /app/lib/message.sh light "GOLANG $GO_VERSION"
+sh /complie/lib/message.sh light "GOLANG $GO_VERSION"
 
 ARCHIVE_NAME="go${GO_VERSION}.linux-amd64.tar.gz"
 DOWNLOAD_URL="https://go.dev/dl/${ARCHIVE_NAME}"
 
 # Değişkenler
-INSTALL_DIR="/app/files/go/${GO_VERSION}"
-LINK_PATH="/app/go${GO_VERSION}"
+INSTALL_DIR="/complie/files/go/${GO_VERSION}"
+LINK_PATH="/complie/go${GO_VERSION}"
 PROFILE="$HOME/.profile"
 
 # Gerekli paketleri kur
@@ -18,7 +18,7 @@ apt update
 apt install -y git wget
 
 # Klasörleri oluştur
-mkdir -p "/app/files/go"
+mkdir -p "/complie/files/go"
 
 # İndirme ve Ayıklama
 echo "Downloading Go ${GO_VERSION}..."
@@ -39,16 +39,16 @@ echo "Creating symlink at ${LINK_PATH}..."
 rm -f "${LINK_PATH}"
 ln -s "${INSTALL_DIR}/bin/go" "${LINK_PATH}"
 
-ln -s "${INSTALL_DIR}/bin/go" "/app/go"
+ln -s "${INSTALL_DIR}/bin/go" "/complie/go"
 
 # Geçici dosyayı temizle
 rm -f "${ARCHIVE_NAME}"
 
 chmod +x "${LINK_PATH}"
-chmod +x "/app/go"
+chmod +x "/complie/go"
 
 echo "==========================================="
-sh /app/lib/message.sh success "Kurulum Tamamlandı go $GO_VERSION"
+sh /complie/lib/message.sh success "Kurulum Tamamlandı go $GO_VERSION"
 echo "Sürüm:   ${GO_VERSION}"
 echo "Hedef:   ${INSTALL_DIR}"
 echo "Kısayol: ${LINK_PATH}"

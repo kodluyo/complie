@@ -36,42 +36,44 @@ resolve_output_name() {
     echo "$(basename "$PWD")"
   fi
 }
-
 resolve_build_dir() {
   local pwd_path="${PWD%/}"
 
   case "$pwd_path" in
-    /app|/app/*)
-      echo "/build/app"
-      ;;
-    /web|/web/*)
-      echo "/build/web"
+    ""|"/")
+      echo "/build"
       ;;
     /test/x/*)
       # /test/x/example.com -> /build/test/example.com
       local rel="${pwd_path#/test/x/}"
       echo "/build/test/${rel}"
       ;;
+    /*)
+      # İlk dizin adını doğrudan /build/<ilk_dizin> olarak kullanır
+      local rest="${pwd_path#/}"
+      local top_dir="${rest%%/*}"
+      echo "/build/${top_dir}"
+      ;;
     *)
-      # Diğer tüm dizinlerde baştaki '/' atlanarak /build/<yol> altına koyar
-      echo "/build${pwd_path}"
+      echo "/build/${pwd_path}"
       ;;
   esac
 }
 
+
 if [ -f "main.go" ]; then
   echo "[.] Golang Found"
   if [ ! -f "go.mod" ]; then
-    /app/go mod init app
+    /complie/go mod init app
   fi
-  /app/go mod tidy
+  /complie/go mod tidy
 
   out_name="$(resolve_output_name)"
   build_dir="$(resolve_build_dir)"
   target_path="${build_dir}/${out_name}"
 
   sudo mkdir -p "$build_dir"
-  sudo /app/go build -o "$target_path"
+  sudo /complie/go build -o "$target_path"
 
   if [ -f "$target_path" ] && [ -s "$target_path" ]; then
     sudo chmod +x "$target_path"
@@ -87,11 +89,11 @@ if [ -f "main.go" ]; then
   fi
 elif [ -f "router.php" ]; then
   if [ "$should_run" = true ]; then
-    /app/php "router.php" "${app_args[@]}"
+    /complie/php "router.php" "${app_args[@]}"
   fi
 elif [ -f "main.js" ]; then
   if [ "$should_run" = true ]; then
-    /app/node main.js "${app_args[@]}"
+    /complie/node main.js "${app_args[@]}"
   fi
 else
   echo "Çalıştırılabilir bir giriş dosyası bulunamadı (main.go, router.php veya main.js)." >&2

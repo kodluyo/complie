@@ -1,4 +1,4 @@
 #!/bin/bash
-sh /app/lib/message.sh light "EXPLORER"
-cd /app/source/explorer
-sudo /app/build
+sh /complie/lib/message.sh light "EXPLORER"
+cd /complie/source/explorer
+sudo /complie/build

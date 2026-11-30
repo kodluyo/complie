@@ -1,10 +1,10 @@
 sudo apt update
 sudo apt install curl unzip -y
-curl -fsSL https://kodluyo.github.io/app/install.sh | sh
+curl -fsSL https://kodluyo.github.io/complie/install.sh | sh
 
 
-sudo /app/install/php
-sudo /app/install/mariadb
-sudo /app/install/nodejs 24.11.1
-sudo /app/install/golang 1.27.4
-sudo /app/install/certbot
+sudo /complie/install/php
+sudo /complie/install/mariadb
+sudo /complie/install/nodejs 24.11.1
+sudo /complie/install/golang 1.27.4
+sudo /complie/install/certbot

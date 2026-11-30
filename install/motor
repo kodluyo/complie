@@ -1,4 +1,4 @@
 #!/bin/bash
-sh /app/lib/message.sh light "MOTOR"
-cd /app/source/motor
-sudo /app/build
+sh /complie/lib/message.sh light "MOTOR"
+cd /complie/source/motor
+sudo /complie/build
