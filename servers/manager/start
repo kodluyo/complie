@@ -22,7 +22,7 @@ PID_EXPLORER=$!
 sudo /app/complie/terminal port=/app/.socket/terminal.sock pass="$PASS" >"$LOG_DIR/terminal.log" 2>&1 &
 PID_TERMINAL=$!
 
-sudo /app/complie/motor port="1881" router="/complie/servers/manager/router.json" >"$LOG_DIR/motor.log" 2>&1 &
+sudo /app/complie/baraj port="1881" router="/complie/servers/manager/router.json" >"$LOG_DIR/motor.log" 2>&1 &
 PID_MOTOR=$!
 
 # Logları etiketli olarak paralel akıt

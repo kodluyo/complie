@@ -1,5 +1,5 @@
 #!/bin/bash
 sudo /complie/install/golang
-sudo /complie/install/motor
+sudo /complie/install/baraj
 sudo /complie/install/explorer
 sudo /complie/install/terminal
