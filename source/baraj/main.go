@@ -158,18 +158,22 @@ func hasHeaderTokenFold(val, token []byte) bool {
 	return false
 }
 
-func parseRequestTarget(buf []byte) (host string, path string, isWebSocket bool) {
+func parseRequestTarget(buf []byte) (method string, host string, path string, isWebSocket bool) {
 	idx := bytes.Index(buf, crlf)
 	if idx == -1 {
-		return "", "", false
+		return "", "", "", false
 	}
 	requestLine := buf[:idx]
 
 	firstSpace := bytes.IndexByte(requestLine, ' ')
 	if firstSpace != -1 {
-		secondSpace := bytes.IndexByte(requestLine[firstSpace+1:], ' ')
+		method = bytesToString(requestLine[:firstSpace])
+		restLine := requestLine[firstSpace+1:]
+		secondSpace := bytes.IndexByte(restLine, ' ')
 		if secondSpace != -1 {
-			path = bytesToString(requestLine[firstSpace+1 : firstSpace+1+secondSpace])
+			path = bytesToString(restLine[:secondSpace])
+		} else {
+			path = bytesToString(restLine)
 		}
 	}
 
@@ -201,7 +205,7 @@ func parseRequestTarget(buf []byte) (host string, path string, isWebSocket bool)
 		rest = rest[nextLineIdx+2:]
 	}
 
-	return host, path, hasUpgradeWS && hasConnUpgrade
+	return method, host, path, hasUpgradeWS && hasConnUpgrade
 }
 
 func bytesToString(b []byte) string {
@@ -237,6 +241,21 @@ func resolveRoute(host, path string) *RouteEntry {
 	}
 
 	return nil
+}
+
+func logRequest(ip, method, host, path, matchedTarget string) {
+	ts := time.Now().Format("2006-01-02 15:04:05")
+	if len(method) > 8 {
+		method = method[:8]
+	}
+	reqDesc := path
+	if host != "" {
+		reqDesc = host + path
+	}
+	if matchedTarget == "" {
+		matchedTarget = "<NONE>"
+	}
+	fmt.Printf("%s | %-15s | %-8s | %s -> %s\n", ts, ip, method, reqDesc, matchedTarget)
 }
 
 // --- Epoll + Splice Sabit Worker Altyapısı ---
@@ -1057,11 +1076,18 @@ func (s *ProxyServer) handleHandshakeAndRoute(clientConn net.Conn, clientIP stri
 		return
 	}
 
-	host, path, isWS := parseRequestTarget(buf[:n])
+	method, host, path, isWS := parseRequestTarget(buf[:n])
+	methodCopy := strings.Clone(method)
 	hostCopy := strings.Clone(host)
 	pathCopy := strings.Clone(path)
 
 	route := resolveRoute(hostCopy, pathCopy)
+	matchedLabel := ""
+	if route != nil {
+		matchedLabel = route.Pattern
+	}
+	logRequest(clientIP, methodCopy, hostCopy, pathCopy, matchedLabel)
+
 	if route == nil || route.NetType == "" {
 		_ = clientConn.Close()
 		return
