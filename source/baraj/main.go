@@ -32,12 +32,11 @@ const (
 	sweepInterval         = 10 * time.Second
 	maxSpliceStepsPerTurn  = 4
 	maxPipePoolPerWorker  = 2048
-	defaultMaxPerIP       = 128
 	defaultHandshakeWkr   = 64
 	defaultHandshakeQueue = 512
-	backendDialTimeout    = 500 * time.Millisecond
-	handshakeReadTimeout  = 2 * time.Second
-	handshakeWriteTimeout = 2 * time.Second
+	backendDialTimeout    = 2 * time.Second
+	handshakeReadTimeout  = 10 * time.Second
+	handshakeWriteTimeout = 5 * time.Second
 )
 
 var (
@@ -67,6 +66,38 @@ type RouterTable struct {
 
 var router = &RouterTable{}
 
+func normalizeHost(h string) string {
+	h = strings.TrimSpace(strings.ToLower(h))
+	if h == "" {
+		return ""
+	}
+	if strings.HasPrefix(h, "[") {
+		if host, _, err := net.SplitHostPort(h); err == nil {
+			return strings.ToLower(host)
+		}
+		return strings.Trim(h, "[]")
+	}
+	if idx := strings.LastIndexByte(h, ':'); idx != -1 {
+		if _, err := strconv.Atoi(h[idx+1:]); err == nil {
+			return h[:idx]
+		}
+	}
+	return h
+}
+
+func normalizePathPrefix(p string) string {
+	if p == "" || p == "/" {
+		return "/"
+	}
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	if len(p) > 1 {
+		p = strings.TrimRight(p, "/")
+	}
+	return p
+}
+
 func loadRoutes(filename string) error {
 	file, err := os.Open(filename)
 	if err != nil {
@@ -88,25 +119,32 @@ func loadRoutes(filename string) error {
 				continue
 			}
 
-			host := cleaned
-			pathPrefix := "/"
-
+			rawHost := cleaned
+			rawPath := "/"
 			if idx := strings.IndexByte(cleaned, '/'); idx != -1 {
-				host = cleaned[:idx]
-				pathPrefix = cleaned[idx:]
+				rawHost = cleaned[:idx]
+				rawPath = cleaned[idx:]
 			}
+
+			host := normalizeHost(rawHost)
+			pathPrefix := normalizePathPrefix(rawPath)
 
 			netType, netAddr := "", ""
 			if idx := strings.IndexByte(target, ':'); idx != -1 {
-				netType = target[:idx]
-				netAddr = target[idx+1:]
+				netType = strings.TrimSpace(target[:idx])
+				netAddr = strings.TrimSpace(target[idx+1:])
 				if netType == "tcp" && !strings.Contains(netAddr, ":") {
 					netAddr = "127.0.0.1:" + netAddr
 				}
 			}
 
+			canonicalPattern := host + pathPrefix
+			if pathPrefix == "/" && !strings.Contains(cleaned, "/") {
+				canonicalPattern = host + "/"
+			}
+
 			allRoutes = append(allRoutes, RouteEntry{
-				Pattern:    cleaned,
+				Pattern:    canonicalPattern,
 				Host:       host,
 				PathPrefix: pathPrefix,
 				Target:     target,
@@ -117,10 +155,13 @@ func loadRoutes(filename string) error {
 	}
 
 	sort.Slice(allRoutes, func(i, j int) bool {
+		if len(allRoutes[i].PathPrefix) != len(allRoutes[j].PathPrefix) {
+			return len(allRoutes[i].PathPrefix) > len(allRoutes[j].PathPrefix)
+		}
 		if len(allRoutes[i].Pattern) != len(allRoutes[j].Pattern) {
 			return len(allRoutes[i].Pattern) > len(allRoutes[j].Pattern)
 		}
-		return allRoutes[i].Pattern > allRoutes[j].Pattern
+		return allRoutes[i].Pattern < allRoutes[j].Pattern
 	})
 
 	hostMap := make(map[string][]RouteEntry)
@@ -215,10 +256,34 @@ func bytesToString(b []byte) string {
 	return unsafe.String(unsafe.SliceData(b), len(b))
 }
 
+func pathMatchesPrefix(path, prefix string) bool {
+	if prefix == "/" {
+		return true
+	}
+	if path == prefix {
+		return true
+	}
+	return strings.HasPrefix(path, prefix+"/")
+}
+
 func matchPrefix(routes []RouteEntry, path string) *RouteEntry {
+	cleanPath := path
+	if qIdx := strings.IndexByte(cleanPath, '?'); qIdx != -1 {
+		cleanPath = cleanPath[:qIdx]
+	}
+	if cleanPath == "" {
+		cleanPath = "/"
+	}
+
 	for i := range routes {
 		entry := &routes[i]
-		if entry.PathPrefix == "/" || strings.HasPrefix(path, entry.PathPrefix) {
+		if entry.PathPrefix != "/" && pathMatchesPrefix(cleanPath, entry.PathPrefix) {
+			return entry
+		}
+	}
+	for i := range routes {
+		entry := &routes[i]
+		if entry.PathPrefix == "/" {
 			return entry
 		}
 	}
@@ -226,10 +291,11 @@ func matchPrefix(routes []RouteEntry, path string) *RouteEntry {
 }
 
 func resolveRoute(host, path string) *RouteEntry {
-	if host != "" {
+	normHost := normalizeHost(host)
+	if normHost != "" {
 		if val := router.byHost.Load(); val != nil {
 			hostMap := val.(map[string][]RouteEntry)
-			if matched := matchPrefix(hostMap[host], path); matched != nil {
+			if matched := matchPrefix(hostMap[normHost], path); matched != nil {
 				return matched
 			}
 		}
@@ -243,8 +309,7 @@ func resolveRoute(host, path string) *RouteEntry {
 	return nil
 }
 
-func logRequest(ip, method, host, path, matchedTarget string) {
-	ts := time.Now().Format("2006-01-02 15:04:05")
+func logRequest(ip, method, host, path string, route *RouteEntry) {
 	if len(method) > 8 {
 		method = method[:8]
 	}
@@ -252,10 +317,11 @@ func logRequest(ip, method, host, path, matchedTarget string) {
 	if host != "" {
 		reqDesc = host + path
 	}
-	if matchedTarget == "" {
-		matchedTarget = "<NONE>"
+	matchedTarget := "<NONE>"
+	if route != nil && route.Target != "" {
+		matchedTarget = fmt.Sprintf("%s (%s)", route.Pattern, route.Target)
 	}
-	fmt.Printf("%s | %-15s | %-8s | %s -> %s\n", ts, ip, method, reqDesc, matchedTarget)
+	log.Printf("%-15s | %-8s | %s -> %s", ip, method, reqDesc, matchedTarget)
 }
 
 // --- Epoll + Splice Sabit Worker Altyapısı ---
@@ -329,6 +395,8 @@ type streamBinding struct {
 type proxiedPair struct {
 	id         uint64
 	clientIP   string
+	target     string
+	startedAt  time.Time
 	clientFd   int
 	backendFd  int
 	server     *ProxyServer
@@ -347,7 +415,7 @@ func (p *proxiedPair) touch() {
 func (p *proxiedPair) releaseSlot() {
 	p.slotOnce.Do(func() {
 		if p.server != nil {
-			p.server.releaseConnSlot(p.clientIP)
+			p.server.releaseConnSlot()
 		}
 	})
 }
@@ -363,7 +431,6 @@ type epollWorker struct {
 
 	closeCh chan *proxiedPair
 
-	// Aşağıdaki alanlar yalnızca worker goroutine'i tarafından okunur/yazılır (race-free).
 	pairs    map[uint64]*proxiedPair
 	fdMap    map[int]streamBinding
 	fdStates map[int]fdWatchState
@@ -513,7 +580,10 @@ func (w *epollWorker) setWriteWatch(fd int, enabled bool) {
 }
 
 func (w *epollWorker) finalizeClosePair(p *proxiedPair) {
-	p.closing.Store(true)
+	if p.closing.Swap(true) {
+		p.releaseSlot()
+		return
+	}
 	p.releaseSlot()
 
 	delete(w.pairs, p.id)
@@ -812,8 +882,6 @@ type handshakeJob struct {
 type ProxyServer struct {
 	listener     net.Listener
 	limiter      chan struct{}
-	maxPerIP     int
-	ipConns      sync.Map // map[string]*atomic.Int32
 	handshakeCh  chan handshakeJob
 	numHSWorkers int
 	workers      []*epollWorker
@@ -826,7 +894,6 @@ type ProxyServer struct {
 func NewProxyServer(
 	listenAddr string,
 	maxConns int,
-	maxPerIP int,
 	numWorkers int,
 	numHSWorkers int,
 	hsQueueSize int,
@@ -886,7 +953,6 @@ func NewProxyServer(
 	return &ProxyServer{
 		listener:     listener,
 		limiter:      make(chan struct{}, maxConns),
-		maxPerIP:     maxPerIP,
 		handshakeCh:  make(chan handshakeJob, hsQueueSize),
 		numHSWorkers: numHSWorkers,
 		workers:      workers,
@@ -904,34 +970,16 @@ func extractClientIP(conn net.Conn) string {
 	return host
 }
 
-func (s *ProxyServer) acquireConnSlot(ip string) bool {
+func (s *ProxyServer) acquireConnSlot() bool {
 	select {
 	case s.limiter <- struct{}{}:
+		return true
 	default:
 		return false
 	}
-
-	if s.maxPerIP > 0 && ip != "" {
-		val, _ := s.ipConns.LoadOrStore(ip, &atomic.Int32{})
-		cnt := val.(*atomic.Int32)
-		if cnt.Add(1) > int32(s.maxPerIP) {
-			cnt.Add(-1)
-			<-s.limiter
-			return false
-		}
-	}
-	return true
 }
 
-func (s *ProxyServer) releaseConnSlot(ip string) {
-	if s.maxPerIP > 0 && ip != "" {
-		if val, ok := s.ipConns.Load(ip); ok {
-			cnt := val.(*atomic.Int32)
-			if cnt.Add(-1) <= 0 {
-				s.ipConns.Delete(ip)
-			}
-		}
-	}
+func (s *ProxyServer) releaseConnSlot() {
 	select {
 	case <-s.limiter:
 	default:
@@ -943,7 +991,7 @@ func (s *ProxyServer) handshakeWorkerLoop() {
 	for job := range s.handshakeCh {
 		if s.shutdown.Load() {
 			_ = job.conn.Close()
-			s.releaseConnSlot(job.ip)
+			s.releaseConnSlot()
 			continue
 		}
 		s.handleHandshakeAndRoute(job.conn, job.ip)
@@ -961,8 +1009,8 @@ func (s *ProxyServer) Start() {
 		go s.handshakeWorkerLoop()
 	}
 
-	log.Printf("🚀 Epoll+Splice Proxy Başlatıldı | Adres: %s | EpollWorkers: %d | HSWorkers: %d | Max Bağlantı: %d | Max/IP: %d",
-		s.listener.Addr().String(), len(s.workers), s.numHSWorkers, cap(s.limiter), s.maxPerIP)
+	log.Printf("🚀 Epoll+Splice Proxy Başlatıldı | Adres: %s | EpollWorkers: %d | HSWorkers: %d | Max Bağlantı: %d",
+		s.listener.Addr().String(), len(s.workers), s.numHSWorkers, cap(s.limiter))
 
 	for {
 		clientConn, err := s.listener.Accept()
@@ -982,10 +1030,12 @@ func (s *ProxyServer) Start() {
 
 		if tcpConn, ok := clientConn.(*net.TCPConn); ok {
 			_ = tcpConn.SetNoDelay(true)
+			_ = tcpConn.SetKeepAlive(true)
+			_ = tcpConn.SetKeepAlivePeriod(30 * time.Second)
 		}
 
 		ip := extractClientIP(clientConn)
-		if !s.acquireConnSlot(ip) {
+		if !s.acquireConnSlot() {
 			_ = clientConn.Close()
 			continue
 		}
@@ -994,7 +1044,7 @@ func (s *ProxyServer) Start() {
 		case s.handshakeCh <- handshakeJob{conn: clientConn, ip: ip}:
 		default:
 			_ = clientConn.Close()
-			s.releaseConnSlot(ip)
+			s.releaseConnSlot()
 		}
 	}
 }
@@ -1061,7 +1111,7 @@ func (s *ProxyServer) handleHandshakeAndRoute(clientConn net.Conn, clientIP stri
 	handedOff := false
 	defer func() {
 		if !handedOff {
-			s.releaseConnSlot(clientIP)
+			s.releaseConnSlot()
 		}
 	}()
 
@@ -1082,11 +1132,7 @@ func (s *ProxyServer) handleHandshakeAndRoute(clientConn net.Conn, clientIP stri
 	pathCopy := strings.Clone(path)
 
 	route := resolveRoute(hostCopy, pathCopy)
-	matchedLabel := ""
-	if route != nil {
-		matchedLabel = route.Pattern
-	}
-	logRequest(clientIP, methodCopy, hostCopy, pathCopy, matchedLabel)
+	logRequest(clientIP, methodCopy, hostCopy, pathCopy, route)
 
 	if route == nil || route.NetType == "" {
 		_ = clientConn.Close()
@@ -1097,18 +1143,22 @@ func (s *ProxyServer) handleHandshakeAndRoute(clientConn net.Conn, clientIP stri
 
 	backendConn, err := net.DialTimeout(route.NetType, route.NetAddr, backendDialTimeout)
 	if err != nil {
+		log.Printf("⚠️ Backend bağlantı hatası (%s -> %s): %v", route.Pattern, route.Target, err)
 		_ = clientConn.Close()
 		return
 	}
 
 	if tcpBackend, ok := backendConn.(*net.TCPConn); ok {
 		_ = tcpBackend.SetNoDelay(true)
+		_ = tcpBackend.SetKeepAlive(true)
+		_ = tcpBackend.SetKeepAlivePeriod(30 * time.Second)
 	}
 
 	if !isWS {
 		_ = backendConn.SetWriteDeadline(time.Now().Add(handshakeWriteTimeout))
 	}
 	if _, err := backendConn.Write(buf[:n]); err != nil {
+		log.Printf("⚠️ Backend yazma hatası (%s -> %s): %v", route.Pattern, route.Target, err)
 		_ = backendConn.Close()
 		_ = clientConn.Close()
 		return
@@ -1137,6 +1187,8 @@ func (s *ProxyServer) handleHandshakeAndRoute(clientConn net.Conn, clientIP stri
 	pair := &proxiedPair{
 		id:        s.pairSeq.Add(1),
 		clientIP:  clientIP,
+		target:    route.Target,
+		startedAt: time.Now(),
 		clientFd:  clientFd,
 		backendFd: backendFd,
 		server:    s,
@@ -1160,14 +1212,13 @@ func (s *ProxyServer) handleHandshakeAndRoute(clientConn net.Conn, clientIP stri
 
 func printUsage() {
 	log.Println("USAGE:")
-	log.Println("  port=[1881] router=[router.json] max=[4000] perip=[128] workers=[CPU] hsw=[64] hsq=[512] idle=[5m]")
+	log.Println("  port=[1881] router=[router.json] max=[4000] workers=[CPU] hsw=[64] hsq=[512] idle=[5m]")
 }
 
 func main() {
 	port := argument("port", "1881")
 	routerFile := argument("router", "router.json")
 	maxConnsStr := argument("max", "4000")
-	perIPStr := argument("perip", strconv.Itoa(defaultMaxPerIP))
 	workersStr := argument("workers", "0")
 	hswStr := argument("hsw", strconv.Itoa(defaultHandshakeWkr))
 	hsqStr := argument("hsq", strconv.Itoa(defaultHandshakeQueue))
@@ -1176,11 +1227,6 @@ func main() {
 	maxConns, err := strconv.Atoi(maxConnsStr)
 	if err != nil || maxConns <= 0 {
 		maxConns = 4000
-	}
-
-	maxPerIP, err := strconv.Atoi(perIPStr)
-	if err != nil || maxPerIP < 0 {
-		maxPerIP = defaultMaxPerIP
 	}
 
 	numWorkers, err := strconv.Atoi(workersStr)
@@ -1208,7 +1254,7 @@ func main() {
 		log.Fatalf("[X] router dosyası yüklenemedi: %v", err)
 	}
 
-	server, err := NewProxyServer(port, maxConns, maxPerIP, numWorkers, numHSWorkers, hsQueueSize, idleTimeout)
+	server, err := NewProxyServer(port, maxConns, numWorkers, numHSWorkers, hsQueueSize, idleTimeout)
 	if err != nil {
 		printUsage()
 		log.Fatalf("[X] sunucu başlatılamadı: %v", err)
