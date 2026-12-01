@@ -1,928 +1,1448 @@
-//go:build linux
-
 package main
 
 import (
-	"bytes"
+	"archive/zip"
+	"crypto/rand"
+	"embed"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
+	"image"
+	"image/gif"
+	"image/jpeg"
+	"image/png"
+	"io"
 	"log"
+	"mime"
+	"net"
+	"net/http"
+	"net/url"
 	"os"
-	"os/signal"
+	"path"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
-	"syscall"
 	"time"
-	"unsafe"
-
-	"golang.org/x/sys/unix"
 )
 
 const (
-	workerCount = 16
-	maxEpEvents = 256
-	spliceChunk = 64 * 1024
+	maxRequestSize  = 64 << 20
+	maxFileSize     = 32 << 20
+	maxReadSize     = 32 << 20
+	maxArchiveSize  = 512 << 20
+	maxArchiveFiles = 10000
 )
 
-var bufferPool = sync.Pool{
-	New: func() any {
-		return make([]byte, 32*1024)
-	},
+type authConfig struct {
+	pass    string
+	forwVal string
 }
 
-type RouteEntry struct {
-	Pattern    string
-	Host       string
-	PathPrefix string
-	Target     string
-	NetType    string
-	NetAddr    string
+type server struct {
+	root       string
+	mountPath  string
+	readOnly   bool
+	extensions map[string]bool
+	user       string
+	password   string
+	showFolder bool
+	auth       authConfig
+	mu         sync.RWMutex
 }
 
-type RouterTable struct {
-	routes atomic.Value
+//go:embed public/index.html public/script.js public/style.css
+var publicFiles embed.FS
+
+type apiResponse struct {
+	Status string      `json:"status"`
+	Data   interface{} `json:"data"`
 }
 
-var router = &RouterTable{}
+type fileItem struct {
+	Name      string      `json:"name"`
+	Size      interface{} `json:"size"`
+	Time      int64       `json:"time"`
+	Inode     string      `json:"inode"`
+	Thumbnail string      `json:"thumbnail,omitempty"`
+}
 
-func loadRoutes(filename string) error {
-	file, err := os.Open(filename)
+func randomHex(byteLen int) string {
+	if byteLen < 1 {
+		byteLen = 1
+	}
+	b := make([]byte, byteLen)
+	if _, err := rand.Read(b); err != nil {
+		log.Fatalf("[X] rastgele deger uretilemedi: %v", err)
+	}
+	return strings.ToUpper(hex.EncodeToString(b))
+}
+
+func renderLoginHTML(basePath string) string {
+	loginAction := strings.TrimRight(basePath, "/") + "/login"
+	return `<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Auth Required</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      width: 100%;
+      background: #0d0d0d;
+      color: #eee;
+      font-family: monospace;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .box {
+      width: 340px;
+      padding: 24px;
+      border: 1px solid #2b2b2b;
+      background: #151515;
+      border-radius: 6px;
+    }
+    input {
+      width: 100%;
+      padding: 10px;
+      margin: 8px 0;
+      border: 1px solid #333;
+      background: #222;
+      color: #fff;
+      border-radius: 5px;
+      text-align: center;
+      font-family: monospace;
+      box-sizing: border-box;
+    }
+    button {
+      width: 100%;
+      padding: 10px;
+      margin-top: 10px;
+      background: #2b2b2b;
+      color: white;
+      border: none;
+      border-radius: 5px;
+      font-family: monospace;
+      text-align: center;
+      cursor: pointer;
+    }
+    button:hover {
+      background: #3d3d3d;
+    }
+  </style>
+</head>
+<body>
+  <form class="box" method="POST" action="` + html.EscapeString(loginAction) + `">
+    <input type="password" name="password" placeholder="Password" autocomplete="off" required autofocus />
+    <button type="submit">ENTER</button>
+  </form>
+</body>
+</html>`
+}
+
+func printUsage() {
+	fmt.Println("USAGE:")
+	fmt.Println("  port=(tcp or unixsocket) [path=/!explorer] [pass=RANDOM] [root=/]")
+	fmt.Println()
+	fmt.Println("OPTIONS:")
+	fmt.Println("  port=ADDR   Dinlenecek TCP adresi/portu veya Unix socket yolu (zorunlu)")
+	fmt.Println("              Ornek: port=8080, port=0.0.0.0:8080, port=/tmp/explorer.sock")
+	fmt.Println("  path=PATH   Uygulama mount yolu (varsayilan: /!explorer)")
+	fmt.Println("  pass=PASS   Giris parolasi (varsayilan: 16 karakterlik RANDOM hex)")
+	fmt.Println("  root=DIR    Dosya yoneticisi kok dizini (varsayilan: /)")
+	fmt.Println()
+	fmt.Println("EXAMPLES:")
+	fmt.Println("  ./app port=8080")
+	fmt.Println("  ./app port=/tmp/explorer.sock path=/!explorer pass=1234 root=/var/www")
+}
+
+func main() {
+	port := argument("port", "none")
+	root := argument("root", "/")
+	rawPath := argument("path", "/!explorer/")
+	pass := argument("pass")
+
+	if port == "" || port == "none" {
+		printUsage()
+		log.Fatalf("[X] Missing port argument")
+	}
+
+	mountPath, err := normalizeMountPath(rawPath)
 	if err != nil {
-		return err
+		log.Fatalf("[X] Invalid FILE_MANAGER_PATH: %v", err)
 	}
-	defer file.Close()
-
-	rawMap := make(map[string]string)
-	if err := json.NewDecoder(file).Decode(&rawMap); err != nil {
-		return err
-	}
-
-	var newRoutes []RouteEntry
-
-	for domains, target := range rawMap {
-		for _, domain := range strings.Split(domains, ",") {
-			cleaned := strings.TrimSpace(domain)
-			if cleaned == "" {
-				continue
-			}
-
-			host := cleaned
-			pathPrefix := "/"
-
-			if idx := strings.IndexByte(cleaned, '/'); idx != -1 {
-				host = cleaned[:idx]
-				pathPrefix = cleaned[idx:]
-			}
-
-			netType, netAddr := "", ""
-			if idx := strings.IndexByte(target, ':'); idx != -1 {
-				netType = target[:idx]
-				netAddr = target[idx+1:]
-				if netType == "tcp" {
-					netAddr = "127.0.0.1:" + netAddr
-				}
-			}
-
-			newRoutes = append(newRoutes, RouteEntry{
-				Pattern:    cleaned,
-				Host:       host,
-				PathPrefix: pathPrefix,
-				Target:     target,
-				NetType:    netType,
-				NetAddr:    netAddr,
-			})
+	if root == "" {
+		root, err = os.Getwd()
+		if err != nil {
+			log.Fatalf("[X] Cannot get working directory: %v", err)
 		}
 	}
 
-	sort.Slice(newRoutes, func(i, j int) bool {
-		if len(newRoutes[i].Pattern) != len(newRoutes[j].Pattern) {
-			return len(newRoutes[i].Pattern) > len(newRoutes[j].Pattern)
-		}
-		return newRoutes[i].Pattern > newRoutes[j].Pattern
-	})
+	root, err = filepath.Abs(root)
+	if err != nil {
+		log.Fatalf("[X] Invalid file root: %v", err)
+	}
 
-	router.routes.Store(newRoutes)
-	log.Printf("🔄 Rotalar yüklendi. Toplam rota sayısı: %d", len(newRoutes))
-	logRoutesTable(newRoutes)
-	return nil
+	root, err = filepath.EvalSymlinks(root)
+	if err != nil {
+		log.Fatalf("[X] Cannot resolve file root: %v", err)
+	}
+
+	info, err := os.Stat(root)
+	if err != nil || !info.IsDir() {
+		log.Fatalf("[X] File root must be an accessible directory: %s", root)
+	}
+
+	if pass == "" {
+		pass = randomHex(8)
+	}
+	forwVal := randomHex(16)
+
+	s := &server{
+		root:       root,
+		mountPath:  mountPath,
+		readOnly:   strings.EqualFold(os.Getenv("FILE_MANAGER_READ_ONLY"), "true"),
+		extensions: parseExtensions(os.Getenv("FILE_MANAGER_EXTENSIONS")),
+		showFolder: strings.EqualFold(os.Getenv("FILE_MANAGER_SHOW_FOLDER_SIZE"), "true"),
+		auth: authConfig{
+			pass:    pass,
+			forwVal: forwVal,
+		},
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", s.route)
+
+	httpServer := &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       2 * time.Minute,
+		WriteTimeout:      2 * time.Minute,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
+	}
+
+	listener, err := listenAny(port)
+	if err != nil {
+		log.Fatalf("[X] Sunucu başlatılamadı (%s): %v", port, err)
+	}
+
+	log.Printf("[+] Sunucu başlatıldı: %s", listener.Addr().String())
+	log.Printf("    Path: %s", mountPath)
+	log.Printf("    Pass: %s", pass)
+	if err := httpServer.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Fatalf("[X] Sunucu hatası: %v", err)
+	}
 }
 
-func logRoutesTable(routes []RouteEntry) {
-	if len(routes) == 0 {
-		log.Println("⚠️  Yüklü rota bulunamadı.")
+// 0.0.0.0:80 veya /tmp/socket gibi adresleri dinler
+func listenAny(addr string) (net.Listener, error) {
+	if strings.Contains(addr, "/") {
+		// Eski socket dosyası varsa temizle
+		if err := os.Remove(addr); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+
+		ln, err := net.Listen("unix", addr)
+		if err != nil {
+			return nil, err
+		}
+
+		if err := os.Chmod(addr, 0660); err != nil {
+			_ = ln.Close()
+			return nil, err
+		}
+
+		return ln, nil
+	}
+
+	return net.Listen("tcp", addr)
+}
+
+func normalizeMountPath(value string) (string, error) {
+	trimmed := strings.Trim(strings.TrimSpace(value), "/")
+	if trimmed == "" {
+		return "", errors.New("must be a non-empty URL path such as /explorer/")
+	}
+	normalized := "/" + trimmed
+	if strings.ContainsAny(normalized, "\\?#\x00") {
+		return "", errors.New("must be a valid URL path such as /explorer/")
+	}
+	for _, part := range strings.Split(trimmed, "/") {
+		if part == "" || part == "." || part == ".." {
+			return "", errors.New("must not contain empty, . or .. path segments")
+		}
+	}
+	return normalized, nil
+}
+
+func (s *server) isAuthenticated(r *http.Request) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	cAuth, err1 := r.Cookie("explorer_auth")
+	cForw, err2 := r.Cookie("explorer_forw")
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	return cAuth.Value == s.auth.pass && cForw.Value == s.auth.forwVal
+}
+
+func (s *server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if r.Method != http.MethodPost {
+		writeHTTPError(w, http.StatusMethodNotAllowed, "Method Not Allowed")
 		return
 	}
 
-	var b strings.Builder
-	b.WriteString("\n")
-	b.WriteString("┌──────────────────────────────┬──────────────────────┬────────────────┬───────────────────────────┐\n")
-	b.WriteString("│ PATTERN                      │ HOST                 │ PATH PREFIX    │ TARGET                    │\n")
-	b.WriteString("├──────────────────────────────┼──────────────────────┼────────────────┼───────────────────────────┤\n")
-
-	for _, r := range routes {
-		hostDisp := r.Host
-		if hostDisp == "" {
-			hostDisp = "*"
-		}
-
-		targetDisp := r.Target
-		if r.NetAddr != "" && r.NetType == "tcp" {
-			targetDisp = r.NetAddr
-		}
-
-		fmt.Fprintf(
-			&b,
-			"│ %-28s │ %-20s │ %-14s │ %-25s │\n",
-			truncateCell(r.Pattern, 28),
-			truncateCell(hostDisp, 20),
-			truncateCell(r.PathPrefix, 14),
-			truncateCell(targetDisp, 25),
-		)
+	if err := r.ParseForm(); err != nil {
+		writeHTTPError(w, http.StatusBadRequest, "Bad Request")
+		return
 	}
 
-	b.WriteString("└──────────────────────────────┴──────────────────────┴────────────────┴───────────────────────────┘")
-	log.Print(b.String())
+	s.mu.RLock()
+	expectedPass := s.auth.pass
+	forwVal := s.auth.forwVal
+	s.mu.RUnlock()
+
+	submittedPass := strings.TrimSpace(r.FormValue("password"))
+	if submittedPass != expectedPass {
+		log.Printf("%s AUTH> Failed login attempt", r.RemoteAddr)
+		writeHTTPError(w, http.StatusUnauthorized, "Unauthorized")
+		return
+	}
+
+	const oneYearSeconds = 365 * 24 * 60 * 60
+
+	http.SetCookie(w, &http.Cookie{
+		Name:     "explorer_auth",
+		Value:    expectedPass,
+		Path:     "/",
+		MaxAge:   oneYearSeconds,
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+	})
+	http.SetCookie(w, &http.Cookie{
+		Name:     "explorer_forw",
+		Value:    forwVal,
+		Path:     "/",
+		MaxAge:   oneYearSeconds,
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+	})
+
+	log.Printf("%s AUTH> Authenticated successfully", r.RemoteAddr)
+	http.Redirect(w, r, s.mountPath+"/", http.StatusFound)
 }
 
-func truncateCell(s string, maxLen int) string {
-	runes := []rune(s)
-	if len(runes) <= maxLen {
-		return s
+func (s *server) route(w http.ResponseWriter, r *http.Request) {
+	loginRoute := s.mountPath + "/login"
+	if r.URL.Path == loginRoute {
+		s.handleLogin(w, r)
+		return
 	}
-	if maxLen <= 1 {
-		return "…"
+
+	rootRoute := s.mountPath + "/root"
+	if r.URL.Path == rootRoute || strings.HasPrefix(r.URL.Path, rootRoute+"/") {
+		if !s.isAuthenticated(r) {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate, private")
+			_, _ = w.Write([]byte(renderLoginHTML(s.mountPath)))
+			return
+		}
+		s.serveUI(w, r, rootRoute)
+		return
 	}
-	return string(runes[:maxLen-1]) + "…"
+
+	if r.URL.Path == s.mountPath || r.URL.Path == s.mountPath+"/" {
+		if !s.isAuthenticated(r) {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate, private")
+			_, _ = w.Write([]byte(renderLoginHTML(s.mountPath)))
+			return
+		}
+		if r.URL.Path == s.mountPath+"/" && r.URL.RawQuery == "" {
+			http.Redirect(w, r, rootRoute, http.StatusFound)
+			return
+		}
+		s.handle(w, r)
+		return
+	}
+
+	if r.URL.Path == s.mountPath+"/script.js" {
+		if !s.isAuthenticated(r) {
+			writeHTTPError(w, http.StatusUnauthorized, "Unauthorized")
+			return
+		}
+		s.serveAsset(w, r, "public/script.js", "text/javascript; charset=utf-8")
+		return
+	}
+	if r.URL.Path == s.mountPath+"/style.css" {
+		if !s.isAuthenticated(r) {
+			writeHTTPError(w, http.StatusUnauthorized, "Unauthorized")
+			return
+		}
+		s.serveAsset(w, r, "public/style.css", "text/css; charset=utf-8")
+		return
+	}
+	writeHTTPError(w, http.StatusNotFound, "404 page not found")
 }
 
-func parseRequestTarget(buf []byte) (host string, path string) {
-	idx := bytes.Index(buf, []byte("\r\n"))
-	if idx == -1 {
-		return "", ""
+func (s *server) serveUI(w http.ResponseWriter, r *http.Request, rootRoute string) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		writeHTTPError(w, http.StatusMethodNotAllowed, "Method not allowed")
+		return
 	}
-	requestLine := buf[:idx]
+	virtual := strings.TrimPrefix(r.URL.Path, rootRoute)
+	target, err := s.resolve(virtual, false)
+	if err != nil {
+		writeHTTPError(w, http.StatusNotFound, "404 page not found")
+		return
+	}
+	virtual = s.virtualPath(target)
 
-	firstSpace := bytes.IndexByte(requestLine, ' ')
-	if firstSpace != -1 {
-		secondSpace := bytes.IndexByte(requestLine[firstSpace+1:], ' ')
-		if secondSpace != -1 {
-			path = bytesToString(requestLine[firstSpace+1 : firstSpace+1+secondSpace])
-		}
+	content, err := publicFiles.ReadFile("public/index.html")
+	if err != nil {
+		writeHTTPError(w, http.StatusInternalServerError, "Explorer page unavailable")
+		return
 	}
+	apiPath, err := json.Marshal(s.mountPath)
+	if err != nil {
+		writeHTTPError(w, http.StatusInternalServerError, "Explorer page unavailable")
+		return
+	}
+	initialPath, err := json.Marshal(virtual)
+	if err != nil {
+		writeHTTPError(w, http.StatusInternalServerError, "Explorer page unavailable")
+		return
+	}
+	page := strings.ReplaceAll(string(content), `"__API_PATH__"`, string(apiPath))
+	page = strings.ReplaceAll(page, `"__INITIAL_PATH__"`, string(initialPath))
+	page = strings.ReplaceAll(page, "__SCRIPT_URL__", html.EscapeString(s.mountPath+"/script.js"))
+	page = strings.ReplaceAll(page, "__STYLE_URL__", html.EscapeString(s.mountPath+"/style.css"))
 
-	rest := buf[idx+2:]
-	for {
-		nextLineIdx := bytes.Index(rest, []byte("\r\n"))
-		if nextLineIdx <= 0 {
-			break
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodGet {
+		if _, err := io.WriteString(w, page); err != nil {
+			log.Printf("Explorer page response failed: %v", err)
 		}
-		line := rest[:nextLineIdx]
-		if len(line) > 5 && bytes.EqualFold(line[:5], []byte("host:")) {
-			host = bytesToString(bytes.TrimSpace(line[5:]))
-			break
-		}
-		rest = rest[nextLineIdx+2:]
 	}
-	return host, path
 }
 
-func bytesToString(b []byte) string {
-	return unsafe.String(unsafe.SliceData(b), len(b))
+func (s *server) serveAsset(w http.ResponseWriter, r *http.Request, name, contentType string) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		writeHTTPError(w, http.StatusMethodNotAllowed, "Method not allowed")
+		return
+	}
+	content, err := publicFiles.ReadFile(name)
+	if err != nil {
+		writeHTTPError(w, http.StatusInternalServerError, "Explorer asset unavailable")
+		return
+	}
+	w.Header().Set("Content-Type", contentType)
+	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodGet {
+		if _, err := w.Write(content); err != nil {
+			log.Printf("Explorer asset response failed: %v", err)
+		}
+	}
 }
 
-func resolveRoute(host, path string) *RouteEntry {
-	val := router.routes.Load()
-	if val == nil {
+func (s *server) handle(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Referrer-Policy", "same-origin")
+	w.Header().Set("X-Frame-Options", "DENY")
+	log.Printf("%s %s %s", r.Method, r.RemoteAddr, r.URL.Path)
+
+	if !s.isAuthenticated(r) {
+		writeError(w, http.StatusUnauthorized, "Unauthorized")
+		return
+	}
+
+	if r.Method == http.MethodPost && !sameOrigin(r) {
+		writeHTTPError(w, http.StatusForbidden, "Cross-origin request rejected")
+		return
+	}
+
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
+		if r.URL.Query().Get("action") == "command" {
+			s.handleCommand(w, r, r.URL.Query())
+			return
+		}
+		writeHTTPError(w, http.StatusNotFound, "404 page not found")
+		return
+	}
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "GET, HEAD, POST")
+		writeHTTPError(w, http.StatusMethodNotAllowed, "Method not allowed")
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestSize)
+	if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") {
+		if err := r.ParseMultipartForm(8 << 20); err != nil {
+			writeError(w, http.StatusBadRequest, "Invalid multipart request")
+			return
+		}
+		if r.MultipartForm != nil {
+			defer r.MultipartForm.RemoveAll()
+		}
+	} else if err := r.ParseForm(); err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid request form")
+		return
+	}
+	if r.Form.Get("action") != "command" {
+		writeError(w, http.StatusBadRequest, "Unknown action")
+		return
+	}
+	s.handleCommand(w, r, r.Form)
+}
+
+func (s *server) handleCommand(w http.ResponseWriter, r *http.Request, values url.Values) {
+	command := values.Get("command")
+	params, err := decodeParameters(values.Get("parameters"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid parameters")
+		return
+	}
+	get := r.Method == http.MethodGet || r.Method == http.MethodHead
+	needsPost := map[string]bool{
+		"mkdir": true, "touch": true, "convert": true, "rm": true, "mv": true,
+		"mv-f": true, "zip": true, "unzip": true, "cp": true, "cp-f": true,
+		"upload": true, "save": true,
+	}
+	if needsPost[command] && get {
+		writeError(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	if needsPost[command] && s.readOnly {
+		writeError(w, http.StatusForbidden, "File manager is read-only")
+		return
+	}
+	if err := s.execute(w, r, command, params, values); err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, os.ErrNotExist) {
+			status = http.StatusNotFound
+		} else if errors.Is(err, os.ErrPermission) {
+			status = http.StatusForbidden
+		} else if errors.Is(err, errConflict) {
+			status = http.StatusConflict
+		} else if errors.Is(err, errUnsupported) {
+			status = http.StatusNotImplemented
+		}
+		writeError(w, status, err.Error())
+	}
+}
+
+var (
+	errConflict    = errors.New("already exists")
+	errUnsupported = errors.New("unsupported operation")
+)
+
+func (s *server) execute(w http.ResponseWriter, r *http.Request, command string, params []string, values url.Values) error {
+	param := func(i int) (string, error) {
+		if i >= len(params) {
+			return "", errors.New("missing command parameter")
+		}
+		return params[i], nil
+	}
+	resolve := func(i int, missing bool) (string, error) {
+		p, err := param(i)
+		if err != nil {
+			return "", err
+		}
+		return s.resolve(p, missing)
+	}
+	success := func(data interface{}) {
+		writeJSON(w, http.StatusOK, apiResponse{Status: "success", Data: data})
+	}
+
+	switch command {
+	case "dir":
+		dir, err := resolve(0, false)
+		if err != nil {
+			return err
+		}
+		list, err := s.listDirectory(dir)
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(s.root, dir)
+		virtual := "/" + filepath.ToSlash(rel)
+		if rel == "." {
+			virtual = "/"
+		}
+		info, err := os.Stat(dir)
+		if err != nil {
+			return err
+		}
+		success(map[string]interface{}{
+			"path":  strings.TrimSuffix(virtual, "/") + "/",
+			"inode": inodeValue(info),
+			"list":  list,
+		})
+	case "tree":
+		dir, err := resolve(0, false)
+		if err != nil {
+			return err
+		}
+		files, err := s.treeFiles(dir)
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(s.root, dir)
+		virtual := "/" + filepath.ToSlash(rel)
+		if rel == "." {
+			virtual = "/"
+		}
+		info, err := os.Stat(dir)
+		if err != nil {
+			return err
+		}
+		success(map[string]interface{}{"path": strings.TrimSuffix(virtual, "/") + "/", "inode": inodeValue(info), "list": files})
+	case "mkdir":
+		dir, err := resolve(0, true)
+		if err != nil {
+			return err
+		}
+		if err = os.MkdirAll(dir, 0755); err != nil {
+			return err
+		}
+		success(dir)
+	case "touch":
+		file, err := resolve(0, true)
+		if err != nil {
+			return err
+		}
+		if !s.allowed(file) {
+			return errors.New("file extension is not allowed")
+		}
+		f, err := os.OpenFile(file, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
+		if err != nil {
+			return err
+		}
+		if err = f.Close(); err != nil {
+			return err
+		}
+		success(int64(0))
+	case "convert":
+		source, err := resolve(0, false)
+		if err != nil {
+			return err
+		}
+		format, err := param(1)
+		if err != nil {
+			return err
+		}
+		target := source + "." + strings.TrimPrefix(strings.ToLower(format), ".")
+		target, err = s.resolveRelative(target, true)
+		if err != nil {
+			return err
+		}
+		if err = s.convertImage(source, target, format); err != nil {
+			return err
+		}
+		success(target)
+	case "rm":
+		force := values.Get("force") == "1"
+		removed := 0
+		for _, raw := range params {
+			target, err := s.resolve(raw, false)
+			if err != nil {
+				return err
+			}
+			if target == s.root {
+				return errors.New("cannot remove root folder")
+			}
+			if err = s.removeOrTrash(target, force); err != nil {
+				return err
+			}
+			removed++
+		}
+		success(map[string]int{"removedCount": removed})
+	case "mv", "mv-f":
+		source, err := resolve(0, false)
+		if err != nil {
+			return err
+		}
+		target, err := resolve(1, true)
+		if err != nil {
+			return err
+		}
+		if !s.allowed(target) {
+			return errors.New("file extension is not allowed")
+		}
+		if err = s.move(source, target, command == "mv-f"); err != nil {
+			return err
+		}
+		success("File moved")
+	case "cp", "cp-f":
+		source, err := resolve(0, false)
+		if err != nil {
+			return err
+		}
+		target, err := resolve(1, true)
+		if err != nil {
+			return err
+		}
+		if !s.allowed(target) {
+			return errors.New("file extension is not allowed")
+		}
+		if err = s.copy(source, target, command == "cp-f"); err != nil {
+			return err
+		}
+		success("File(s) Copied")
+	case "zip":
+		if len(params) < 2 {
+			return errors.New("zip requires sources and a target")
+		}
+		sources := make([]string, 0, len(params)-1)
+		for _, raw := range params[:len(params)-1] {
+			source, err := s.resolve(raw, false)
+			if err != nil {
+				return err
+			}
+			sources = append(sources, source)
+		}
+		target, err := s.resolve(params[len(params)-1], true)
+		if err != nil {
+			return err
+		}
+		target, err = uniquePath(target)
+		if err != nil {
+			return err
+		}
+		if err = s.zipFiles(sources, target); err != nil {
+			return err
+		}
+		success(s.virtualPath(target))
+	case "unzip":
+		source, err := resolve(0, false)
+		if err != nil {
+			return err
+		}
+		target, err := resolve(1, true)
+		if err != nil {
+			return err
+		}
+		target, err = uniquePath(target)
+		if err != nil {
+			return err
+		}
+		if err = s.unzipFile(source, target); err != nil {
+			return err
+		}
+		success("File unzipped")
+	case "upload":
+		target, err := resolve(0, false)
+		if err != nil {
+			return err
+		}
+		if !isDirectory(target) {
+			return errors.New("upload target is not a directory")
+		}
+		files, err := s.upload(r, target, values.Get("replace") == "true")
+		if err != nil {
+			return err
+		}
+		success(files)
+	case "image", "download":
+		file, err := resolve(0, false)
+		if err != nil {
+			return err
+		}
+		info, err := os.Stat(file)
+		if err != nil || !info.Mode().IsRegular() {
+			return errors.New("file not found")
+		}
+		contentType := mime.TypeByExtension(filepath.Ext(file))
+		if contentType == "" {
+			contentType = "application/octet-stream"
+		}
+		if command == "image" {
+			if !strings.HasPrefix(contentType, "image/") {
+				return errors.New("not an image")
+			}
+			w.Header().Set("Content-Disposition", "inline")
+		} else {
+			w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename*=UTF-8''%s", url.PathEscape(filepath.Base(file))))
+		}
+		w.Header().Set("Content-Type", contentType)
+		http.ServeFile(w, r, file)
+	case "cat":
+		file, err := resolve(0, false)
+		if err != nil {
+			return err
+		}
+		info, err := os.Stat(file)
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() || info.Size() > maxReadSize {
+			return errors.New("file is not a regular file or is too large to edit")
+		}
+		content, err := os.ReadFile(file)
+		if err != nil {
+			return err
+		}
+		success(map[string]string{"path": file, "content": string(content)})
+	case "save":
+		file, err := resolve(0, true)
+		if err != nil {
+			return err
+		}
+		if !s.allowed(file) {
+			return errors.New("file extension is not allowed")
+		}
+		content, err := base64.StdEncoding.DecodeString(strings.ReplaceAll(values.Get("content"), " ", "+"))
+		if err != nil {
+			return errors.New("invalid file content encoding")
+		}
+		content = []byte(strings.ReplaceAll(string(content), "\r\n", "\n"))
+		if len(content) > maxReadSize {
+			return errors.New("file is too large")
+		}
+		if err = os.WriteFile(file, content, 0644); err != nil {
+			return err
+		}
+		success("File Saved")
+	case "properties":
+		file, err := resolve(0, false)
+		if err != nil {
+			return err
+		}
+		size, err := s.pathSize(file)
+		if err != nil {
+			return err
+		}
+		success(formatSize(size))
+	default:
+		return errors.New("unknown command")
+	}
+	return nil
+}
+
+func (s *server) resolve(virtual string, allowMissing bool) (string, error) {
+	return s.resolveRelative(virtual, allowMissing)
+}
+
+func (s *server) resolveRelative(virtual string, allowMissing bool) (string, error) {
+	if strings.ContainsRune(virtual, 0) {
+		return "", errors.New("invalid path")
+	}
+	virtual = strings.ReplaceAll(virtual, "\\", "/")
+
+	virtual = "/" + strings.TrimLeft(virtual, "/")
+	parts := strings.Split(strings.Trim(virtual, "/"), "/")
+	clean := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if part == "" || part == "." {
+			continue
+		}
+		if part == ".." || strings.Contains(part, ":") {
+			return "", errors.New("path traversal is not allowed")
+		}
+		clean = append(clean, part)
+	}
+	current := s.root
+	for i, part := range clean {
+		current = filepath.Join(current, filepath.FromSlash(part))
+		rel, err := filepath.Rel(s.root, current)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return "", errors.New("path is outside the file root")
+		}
+		info, err := os.Lstat(current)
+		if errors.Is(err, os.ErrNotExist) {
+			if allowMissing {
+				continue
+			}
+			return "", err
+		}
+		if err != nil {
+			return "", err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", errors.New("symbolic links are not allowed")
+		}
+		if i < len(clean)-1 && !info.IsDir() {
+			return "", errors.New("path component is not a directory")
+		}
+	}
+	return current, nil
+}
+
+func (s *server) virtualPath(full string) string {
+	rel, err := filepath.Rel(s.root, full)
+	if err != nil || rel == "." {
+		return "/"
+	}
+	return "/" + filepath.ToSlash(rel)
+}
+
+func (s *server) allowed(file string) bool {
+	if len(s.extensions) == 0 {
+		return true
+	}
+	return s.extensions[strings.ToLower(filepath.Ext(file))]
+}
+
+func (s *server) listDirectory(dir string) (map[string]interface{}, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	folders := make([]fileItem, 0)
+	files := make([]fileItem, 0)
+	for _, entry := range entries {
+		info, err := os.Lstat(filepath.Join(dir, entry.Name()))
+		if err != nil || info.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		item := fileItem{
+			Name:  entry.Name(),
+			Time:  info.ModTime().UnixMilli(),
+			Inode: inodeValue(info),
+		}
+		if info.IsDir() {
+			item.Size = ""
+			if s.showFolder {
+				item.Size, err = s.pathSize(filepath.Join(dir, entry.Name()))
+				if err != nil {
+					return nil, err
+				}
+			}
+			folders = append(folders, item)
+		} else if info.Mode().IsRegular() {
+			item.Size = info.Size()
+			ext := strings.ToLower(filepath.Ext(entry.Name()))
+			if ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".gif" || ext == ".webp" {
+				item.Thumbnail = entry.Name()
+			} else if ext == ".svg" && info.Size() < 5000 {
+				item.Thumbnail = entry.Name()
+			}
+			files = append(files, item)
+		}
+	}
+	return map[string]interface{}{"folders": folders, "files": files}, nil
+}
+
+func (s *server) treeFiles(root string) ([]string, error) {
+	files := make([]string, 0)
+	err := filepath.WalkDir(root, func(file string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.Type()&os.ModeSymlink != 0 {
+			if entry.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !entry.IsDir() {
+			rel, err := filepath.Rel(root, file)
+			if err != nil {
+				return err
+			}
+			files = append(files, filepath.ToSlash(rel))
+			if len(files) > 100000 {
+				return errors.New("directory contains too many files")
+			}
+		}
+		return nil
+	})
+	return files, err
+}
+
+func (s *server) pathSize(file string) (int64, error) {
+	var total int64
+	err := filepath.WalkDir(file, func(p string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
+		if !entry.IsDir() {
+			info, err := entry.Info()
+			if err != nil {
+				return err
+			}
+			total += info.Size()
+		}
+		return nil
+	})
+	return total, err
+}
+
+func (s *server) removeOrTrash(target string, force bool) error {
+	rel, _ := filepath.Rel(s.root, target)
+	insideTrash := strings.HasPrefix(filepath.ToSlash(rel), ".trash/")
+	if force || insideTrash {
+		return os.RemoveAll(target)
+	}
+	trash, err := s.resolve(".trash", true)
+	if err != nil {
+		return err
+	}
+	if err = os.MkdirAll(trash, 0700); err != nil {
+		return err
+	}
+	dest, err := uniquePath(filepath.Join(trash, filepath.Base(target)))
+	if err != nil {
+		return err
+	}
+	return os.Rename(target, dest)
+}
+
+func (s *server) move(source, target string, overwrite bool) error {
+	if source == target {
+		return errors.New("source and target are identical")
+	}
+	if _, err := os.Lstat(target); err == nil {
+		if !overwrite {
+			return errConflict
+		}
+		if err = os.RemoveAll(target); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return os.Rename(source, target)
+}
+
+func (s *server) copy(source, target string, overwrite bool) error {
+	if source == target {
+		return errors.New("source and target are identical")
+	}
+	if info, err := os.Stat(source); err != nil {
+		return err
+	} else if info.IsDir() {
+		rel, err := filepath.Rel(source, target)
+		if err != nil || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))) {
+			return errors.New("cannot copy a folder into itself")
+		}
+	}
+	if _, err := os.Lstat(target); err == nil {
+		if !overwrite {
+			return errConflict
+		}
+		if err = os.RemoveAll(target); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return copyPath(source, target)
+}
+
+func copyPath(source, target string) error {
+	info, err := os.Lstat(source)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("symbolic links are not allowed")
+	}
+	if info.IsDir() {
+		if err = os.Mkdir(target, info.Mode().Perm()); err != nil {
+			return err
+		}
+		entries, err := os.ReadDir(source)
+		if err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			if err = copyPath(filepath.Join(source, entry.Name()), filepath.Join(target, entry.Name())); err != nil {
+				return err
+			}
+		}
 		return nil
 	}
-	routes := val.([]RouteEntry)
-	var fallback *RouteEntry
+	if !info.Mode().IsRegular() {
+		return errors.New("unsupported file type")
+	}
+	in, err := os.Open(source)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, info.Mode().Perm())
+	if err != nil {
+		return err
+	}
+	_, copyErr := io.Copy(out, in)
+	closeErr := out.Close()
+	if copyErr != nil {
+		return copyErr
+	}
+	return closeErr
+}
 
-	for i := range routes {
-		entry := &routes[i]
-		if entry.Host == "" {
-			if fallback == nil && strings.HasPrefix(path, entry.PathPrefix) {
-				fallback = entry
+func (s *server) zipFiles(sources []string, target string) error {
+	temp, err := os.CreateTemp(filepath.Dir(target), ".zip-*.tmp")
+	if err != nil {
+		return err
+	}
+	tempPath := temp.Name()
+	defer os.Remove(tempPath)
+	writer := zip.NewWriter(temp)
+	for _, source := range sources {
+		err = filepath.WalkDir(source, func(file string, entry os.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if filepath.Clean(file) == filepath.Clean(tempPath) {
+				return nil
+			}
+			if entry.Type()&os.ModeSymlink != 0 {
+				return errors.New("symbolic links cannot be archived")
+			}
+			rel, err := filepath.Rel(filepath.Dir(source), file)
+			if err != nil {
+				return err
+			}
+			name := filepath.ToSlash(rel)
+			if entry.IsDir() {
+				name = strings.TrimSuffix(name, "/") + "/"
+			}
+			info, err := entry.Info()
+			if err != nil {
+				return err
+			}
+			header, err := zip.FileInfoHeader(info)
+			if err != nil {
+				return err
+			}
+			header.Name = name
+			if entry.IsDir() {
+				header.Name = strings.TrimSuffix(name, "/") + "/"
+			}
+			out, err := writer.CreateHeader(header)
+			if err != nil || entry.IsDir() {
+				return err
+			}
+			in, err := os.Open(file)
+			if err != nil {
+				return err
+			}
+			_, copyErr := io.Copy(out, in)
+			closeErr := in.Close()
+			if copyErr != nil {
+				return copyErr
+			}
+			return closeErr
+		})
+		if err != nil {
+			_ = writer.Close()
+			_ = temp.Close()
+			return err
+		}
+	}
+	if err = writer.Close(); err != nil {
+		_ = temp.Close()
+		return err
+	}
+	if err = temp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tempPath, target)
+}
+
+func (s *server) unzipFile(source, target string) error {
+	reader, err := zip.OpenReader(source)
+	if err != nil {
+		return err
+	}
+	defer reader.Close()
+	if len(reader.File) > maxArchiveFiles {
+		return errors.New("archive contains too many files")
+	}
+	temp, err := os.MkdirTemp(filepath.Dir(target), ".unzip-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(temp)
+	var total int64
+	for _, entry := range reader.File {
+		name := strings.ReplaceAll(entry.Name, "\\", "/")
+		if strings.HasPrefix(name, "/") || strings.Contains(name, ":") {
+			return errors.New("archive contains an absolute path")
+		}
+		for _, component := range strings.Split(name, "/") {
+			if component == ".." {
+				return errors.New("archive path traversal rejected")
+			}
+		}
+		mode := entry.Mode()
+		if mode&os.ModeSymlink != 0 || (!mode.IsRegular() && !mode.IsDir()) {
+			return errors.New("archive contains an unsupported file type")
+		}
+		total += int64(entry.UncompressedSize64)
+		if total > maxArchiveSize {
+			return errors.New("archive expands beyond the size limit")
+		}
+		dst := filepath.Join(temp, filepath.FromSlash(path.Clean(name)))
+		rel, err := filepath.Rel(temp, dst)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return errors.New("archive path traversal rejected")
+		}
+		if entry.FileInfo().IsDir() {
+			if err = os.MkdirAll(dst, 0755); err != nil {
+				return err
 			}
 			continue
 		}
-
-		if entry.Host == host {
-			if entry.PathPrefix == "/" || strings.HasPrefix(path, entry.PathPrefix) {
-				return entry
+		if err = os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
+			return err
+		}
+		in, err := entry.Open()
+		if err != nil {
+			return err
+		}
+		out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
+		if err != nil {
+			_ = in.Close()
+			return err
+		}
+		_, copyErr := io.Copy(out, io.LimitReader(in, maxArchiveSize+1))
+		closeInErr := in.Close()
+		closeOutErr := out.Close()
+		for _, currentErr := range []error{copyErr, closeInErr, closeOutErr} {
+			if currentErr != nil {
+				return currentErr
 			}
 		}
+	}
+	return os.Rename(temp, target)
+}
+
+func (s *server) upload(r *http.Request, target string, replace bool) ([]string, error) {
+	if r.MultipartForm == nil {
+		return nil, errors.New("multipart upload required")
+	}
+	keys := make([]string, 0, len(r.MultipartForm.File))
+	for key := range r.MultipartForm.File {
+		if key == "upload" || strings.HasPrefix(key, "upload[") {
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+	result := make([]string, 0)
+	for _, key := range keys {
+		for _, header := range r.MultipartForm.File[key] {
+			name := path.Base(strings.ReplaceAll(header.Filename, "\\", "/"))
+			if name == "." || name == "/" || name == "" || name == ".." {
+				return nil, errors.New("invalid upload filename")
+			}
+			dst, err := s.resolve(filepath.ToSlash(filepath.Join(s.virtualPath(target), name)), true)
+			if err != nil {
+				return nil, err
+			}
+			if !s.allowed(dst) {
+				return nil, errors.New("file extension is not allowed")
+			}
+			if !replace {
+				dst, err = uniquePath(dst)
+				if err != nil {
+					return nil, err
+				}
+			}
+			in, err := header.Open()
+			if err != nil {
+				return nil, err
+			}
+			out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0644)
+			if err != nil {
+				_ = in.Close()
+				return nil, err
+			}
+			n, copyErr := io.Copy(out, io.LimitReader(in, maxFileSize+1))
+			closeInErr := in.Close()
+			closeOutErr := out.Close()
+			if n > maxFileSize {
+				_ = os.Remove(dst)
+				return nil, errors.New("uploaded file exceeds the size limit")
+			}
+			if copyErr != nil {
+				return nil, copyErr
+			}
+			if closeInErr != nil {
+				return nil, closeInErr
+			}
+			if closeOutErr != nil {
+				return nil, closeOutErr
+			}
+			result = append(result, filepath.Base(dst))
+		}
+	}
+	return result, nil
+}
+
+func (s *server) convertImage(source, target, format string) error {
+	in, err := os.Open(source)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	img, _, err := image.Decode(in)
+	if err != nil {
+		return fmt.Errorf("%w: %v", errUnsupported, err)
+	}
+	out, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
+	if err != nil {
+		return err
+	}
+	format = strings.TrimPrefix(strings.ToLower(format), ".")
+	switch format {
+	case "jpg", "jpeg":
+		err = jpeg.Encode(out, img, &jpeg.Options{Quality: 75})
+	case "png":
+		err = png.Encode(out, img)
+	case "gif":
+		err = gif.Encode(out, img, nil)
+	default:
+		err = fmt.Errorf("%w: image format %q", errUnsupported, format)
+	}
+	closeErr := out.Close()
+	if err != nil {
+		_ = os.Remove(target)
+		return err
+	}
+	return closeErr
+}
+
+func decodeParameters(raw string) ([]string, error) {
+	if raw == "" {
+		return nil, nil
+	}
+	values := strings.Split(raw, ",")
+	decoded := make([]string, len(values))
+	for i, value := range values {
+		value = strings.ReplaceAll(value, " ", "+")
+		data, err := base64.StdEncoding.DecodeString(value)
+		if err != nil {
+			data, err = base64.RawStdEncoding.DecodeString(strings.TrimRight(value, "="))
+		}
+		if err != nil {
+			return nil, err
+		}
+		decoded[i] = string(data)
+	}
+	return decoded, nil
+}
+
+func parseExtensions(raw string) map[string]bool {
+	if strings.TrimSpace(raw) == "" || strings.TrimSpace(raw) == "*" {
+		return nil
+	}
+	result := make(map[string]bool)
+	for _, ext := range strings.Split(raw, ",") {
+		ext = strings.TrimSpace(strings.ToLower(ext))
+		if ext != "" {
+			if !strings.HasPrefix(ext, ".") {
+				ext = "." + ext
+			}
+			result[ext] = true
+		}
+	}
+	return result
+}
+
+func uniquePath(file string) (string, error) {
+	if _, err := os.Lstat(file); errors.Is(err, os.ErrNotExist) {
+		return file, nil
+	} else if err != nil {
+		return "", err
+	}
+	ext := filepath.Ext(file)
+	base := strings.TrimSuffix(file, ext)
+	for i := 1; i < 100000; i++ {
+		candidate := fmt.Sprintf("%s_%d%s", base, i, ext)
+		if _, err := os.Lstat(candidate); errors.Is(err, os.ErrNotExist) {
+			return candidate, nil
+		} else if err != nil {
+			return "", err
+		}
+	}
+	return "", errors.New("cannot find a unique filename")
+}
+
+func sameOrigin(r *http.Request) bool {
+	if r.Header.Get("Sec-Fetch-Site") == "cross-site" {
+		return false
+	}
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return true
+	}
+	parsed, err := url.Parse(origin)
+	if err != nil || parsed.Host == "" {
+		return false
+	}
+	return strings.EqualFold(parsed.Host, r.Host)
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func inodeValue(info os.FileInfo) string {
+	return strconv.FormatInt(info.ModTime().UnixNano(), 10)
+}
+
+func isDirectory(file string) bool {
+	info, err := os.Stat(file)
+	return err == nil && info.IsDir()
+}
+
+func formatSize(size int64) string {
+	units := []string{"", "KB", "MB", "GB", "TB"}
+	value := float64(size)
+	i := 0
+	for value >= 1000 && i < len(units)-1 {
+		value /= 1000
+		i++
+	}
+	return fmt.Sprintf("%.2f %s", value, units[i])
+}
+
+func env(key, fallback string) string {
+	if value := os.Getenv(key); value != "" {
+		return value
 	}
 	return fallback
 }
 
-// Yeni HTTP isteğinin başlangıcını (request line) yakalayıp hedefi çözen yardımcı
-func isHTTPRequestStart(buf []byte) bool {
-	return bytes.HasPrefix(buf, []byte("GET ")) ||
-		bytes.HasPrefix(buf, []byte("POST ")) ||
-		bytes.HasPrefix(buf, []byte("PUT ")) ||
-		bytes.HasPrefix(buf, []byte("DELETE ")) ||
-		bytes.HasPrefix(buf, []byte("HEAD ")) ||
-		bytes.HasPrefix(buf, []byte("OPTIONS ")) ||
-		bytes.HasPrefix(buf, []byte("PATCH "))
-}
-
-type epollWorker struct {
-	id      int
-	epfd    int
-	wakeR   int
-	wakeW   int
-	mu      sync.Mutex
-	conns   map[int]*relayConn
-	active  atomic.Int64
-	maxLoad int64
-}
-
-type relayConn struct {
-	clientFd    int
-	backFd      int
-	activeRoute *RouteEntry
-	worker      *epollWorker
-	pipeC2B     [2]int
-	pipeB2C     [2]int
-	bufC2B      int64
-	bufB2C      int64
-	closed      atomic.Bool
-}
-
-func newEpollWorker(id int, maxLoad int64) (*epollWorker, error) {
-	epfd, err := unix.EpollCreate1(unix.EPOLL_CLOEXEC)
-	if err != nil {
-		return nil, err
-	}
-
-	var wakePipe [2]int
-	if err := unix.Pipe2(wakePipe[:], unix.O_CLOEXEC|unix.O_NONBLOCK); err != nil {
-		unix.Close(epfd)
-		return nil, err
-	}
-
-	if err := unix.EpollCtl(epfd, unix.EPOLL_CTL_ADD, wakePipe[0], &unix.EpollEvent{
-		Events: unix.EPOLLIN,
-		Fd:     int32(wakePipe[0]),
-	}); err != nil {
-		unix.Close(wakePipe[0])
-		unix.Close(wakePipe[1])
-		unix.Close(epfd)
-		return nil, err
-	}
-
-	return &epollWorker{
-		id:      id,
-		epfd:    epfd,
-		wakeR:   wakePipe[0],
-		wakeW:   wakePipe[1],
-		conns:   make(map[int]*relayConn),
-		maxLoad: maxLoad,
-	}, nil
-}
-
-func (w *epollWorker) setWriteInterest(fd int, wantWrite bool) {
-	events := uint32(unix.EPOLLIN | unix.EPOLLRDHUP)
-	if wantWrite {
-		events |= unix.EPOLLOUT
-	}
-	_ = unix.EpollCtl(w.epfd, unix.EPOLL_CTL_MOD, fd, &unix.EpollEvent{
-		Events: events,
-		Fd:     int32(fd),
-	})
-}
-
-// Mevcut bağlantıda farklı bir rotaya geçen HTTP isteğini hedef sokete yönlendirir
-func (w *epollWorker) rerouteIfNeeded(rc *relayConn) bool {
-	probe := bufferPool.Get().([]byte)
-	defer bufferPool.Put(probe)
-
-	// Soketten veriyi tüketmeden (MSG_PEEK) yeni HTTP isteğini önizlemek için Recvfrom kullanılır
-	n, _, err := unix.Recvfrom(rc.clientFd, probe, unix.MSG_PEEK)
-	if err != nil {
-		if err == unix.EAGAIN || err == unix.EWOULDBLOCK {
-			return true
-		}
-		return false
-	}
-	if n == 0 {
-		return false
-	}
-
-	if !isHTTPRequestStart(probe[:n]) {
-		return true
-	}
-
-	host, path := parseRequestTarget(probe[:n])
-	if path == "" {
-		return true
-	}
-
-	nextRoute := resolveRoute(host, path)
-	if nextRoute == nil || nextRoute.NetAddr == "" {
-		log.Printf("[!] Keep-alive rota bulunamadı: clientFd=%d host=%q path=%q", rc.clientFd, host, path)
-		return false
-	}
-
-	if rc.activeRoute != nil && rc.activeRoute.Target == nextRoute.Target {
-		return true
-	}
-
-	var newBackFd int
-	var dialErr error
-	switch nextRoute.NetType {
-	case "tcp":
-		newBackFd, dialErr = dialTCPv4(nextRoute.NetAddr)
-	case "unix":
-		newBackFd, dialErr = dialUnixSocket(nextRoute.NetAddr)
-	default:
-		return false
-	}
-	if dialErr != nil {
-		log.Printf("[!] Keep-alive backend geçiş hatası (%s): %v", nextRoute.Target, dialErr)
-		return false
-	}
-
-	// Eski backend fd'sini epoll'dan çıkarıp kapatarak yeni hedefe geç
-	_ = unix.EpollCtl(w.epfd, unix.EPOLL_CTL_DEL, rc.backFd, nil)
-	w.mu.Lock()
-	delete(w.conns, rc.backFd)
-	w.mu.Unlock()
-	_ = unix.Close(rc.backFd)
-
-	rc.backFd = newBackFd
-	rc.activeRoute = nextRoute
-	rc.bufC2B = 0
-	rc.bufB2C = 0
-
-	evBack := &unix.EpollEvent{
-		Events: unix.EPOLLIN | unix.EPOLLRDHUP,
-		Fd:     int32(rc.backFd),
-	}
-	if err := unix.EpollCtl(w.epfd, unix.EPOLL_CTL_ADD, rc.backFd, evBack); err != nil {
-		return false
-	}
-
-	w.mu.Lock()
-	w.conns[rc.backFd] = rc
-	w.mu.Unlock()
-
-	log.Printf("[REROUTE] clientFd=%d -> backFd=%d | host=%q path=%q | pattern=%q -> %s",
-		rc.clientFd, rc.backFd, host, path, nextRoute.Pattern, nextRoute.Target)
-	return true
-}
-
-func (w *epollWorker) register(rc *relayConn) error {
-	if w.active.Load() >= w.maxLoad {
-		return errors.New("worker capacity full")
-	}
-
-	if err := unix.Pipe2(rc.pipeC2B[:], unix.O_CLOEXEC|unix.O_NONBLOCK); err != nil {
-		return err
-	}
-	if err := unix.Pipe2(rc.pipeB2C[:], unix.O_CLOEXEC|unix.O_NONBLOCK); err != nil {
-		unix.Close(rc.pipeC2B[0])
-		unix.Close(rc.pipeC2B[1])
-		return err
-	}
-
-	evClient := &unix.EpollEvent{
-		Events: unix.EPOLLIN | unix.EPOLLRDHUP,
-		Fd:     int32(rc.clientFd),
-	}
-	evBack := &unix.EpollEvent{
-		Events: unix.EPOLLIN | unix.EPOLLRDHUP,
-		Fd:     int32(rc.backFd),
-	}
-
-	if err := unix.EpollCtl(w.epfd, unix.EPOLL_CTL_ADD, rc.clientFd, evClient); err != nil {
-		rc.close()
-		return err
-	}
-	if err := unix.EpollCtl(w.epfd, unix.EPOLL_CTL_ADD, rc.backFd, evBack); err != nil {
-		rc.close()
-		return err
-	}
-
-	w.mu.Lock()
-	w.conns[rc.clientFd] = rc
-	w.conns[rc.backFd] = rc
-	w.active.Add(1)
-	w.mu.Unlock()
-
-	_, _ = unix.Write(w.wakeW, []byte{1})
-	return nil
-}
-
-func (w *epollWorker) loop(wg *sync.WaitGroup, stopCh <-chan struct{}) {
-	defer wg.Done()
-	events := make([]unix.EpollEvent, maxEpEvents)
-	drainBuf := make([]byte, 64)
-
-	for {
-		select {
-		case <-stopCh:
-			w.closeAll()
-			return
-		default:
-		}
-
-		n, err := unix.EpollWait(w.epfd, events, 50)
-		if err != nil {
-			if err == unix.EINTR {
-				continue
-			}
-			return
-		}
-
-		for i := 0; i < n; i++ {
-			fd := int(events[i].Fd)
-			if fd == w.wakeR {
-				for {
-					_, rErr := unix.Read(w.wakeR, drainBuf)
-					if rErr != nil {
-						break
-					}
-				}
-				continue
-			}
-
-			w.mu.Lock()
-			rc := w.conns[fd]
-			w.mu.Unlock()
-			if rc == nil || rc.closed.Load() {
-				continue
-			}
-
-			ev := events[i].Events
-			if ev&(unix.EPOLLERR|unix.EPOLLHUP) != 0 {
-				w.remove(rc)
-				continue
-			}
-
-			if fd == rc.clientFd {
-				if ev&(unix.EPOLLIN|unix.EPOLLRDHUP) != 0 {
-					// İstemciden gelen her okuma öncesinde yeni HTTP isteği varsa rotayı doğrula
-					if !w.rerouteIfNeeded(rc) {
-						w.remove(rc)
-						continue
-					}
-					if !w.pump(rc.clientFd, rc.backFd, &rc.pipeC2B, &rc.bufC2B) {
-						w.remove(rc)
-						continue
-					}
-					w.setWriteInterest(rc.backFd, rc.bufC2B > 0)
-				}
-				if ev&unix.EPOLLOUT != 0 && rc.bufB2C > 0 {
-					if !w.flush(rc.clientFd, &rc.pipeB2C, &rc.bufB2C) {
-						w.remove(rc)
-						continue
-					}
-					w.setWriteInterest(rc.clientFd, rc.bufB2C > 0)
-				}
-			} else if fd == rc.backFd {
-				if ev&(unix.EPOLLIN|unix.EPOLLRDHUP) != 0 {
-					if !w.pump(rc.backFd, rc.clientFd, &rc.pipeB2C, &rc.bufB2C) {
-						w.remove(rc)
-						continue
-					}
-					w.setWriteInterest(rc.clientFd, rc.bufB2C > 0)
-				}
-				if ev&unix.EPOLLOUT != 0 && rc.bufC2B > 0 {
-					if !w.flush(rc.backFd, &rc.pipeC2B, &rc.bufC2B) {
-						w.remove(rc)
-						continue
-					}
-					w.setWriteInterest(rc.backFd, rc.bufC2B > 0)
-				}
-			}
-		}
+func writeJSON(w http.ResponseWriter, status int, value interface{}) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	if err := json.NewEncoder(w).Encode(value); err != nil {
+		log.Printf("JSON response failed: %v", err)
 	}
 }
 
-func (w *epollWorker) pump(srcFd, dstFd int, pipeFd *[2]int, buffered *int64) bool {
-	if *buffered == 0 {
-		n, err := unix.Splice(srcFd, nil, pipeFd[1], nil, spliceChunk, unix.SPLICE_F_MORE|unix.SPLICE_F_NONBLOCK)
-		if err != nil {
-			if err == unix.EAGAIN || err == unix.EWOULDBLOCK {
-				return true
-			}
-			return false
-		}
-		if n == 0 {
-			return false
-		}
-		*buffered = n
-	}
-	return w.flush(dstFd, pipeFd, buffered)
+func writeError(w http.ResponseWriter, status int, message string) {
+	writeJSON(w, status, apiResponse{Status: "error", Data: message + "\nExplorer"})
 }
 
-func (w *epollWorker) flush(dstFd int, pipeFd *[2]int, buffered *int64) bool {
-	for *buffered > 0 {
-		n, err := unix.Splice(pipeFd[0], nil, dstFd, nil, int(*buffered), unix.SPLICE_F_MORE|unix.SPLICE_F_NONBLOCK)
-		if err != nil {
-			if err == unix.EAGAIN || err == unix.EWOULDBLOCK {
-				return true
-			}
-			return false
-		}
-		if n == 0 {
-			return false
-		}
-		*buffered -= n
-	}
-	return true
-}
-
-func (w *epollWorker) remove(rc *relayConn) {
-	if !rc.closed.CompareAndSwap(false, true) {
-		return
-	}
-	_ = unix.EpollCtl(w.epfd, unix.EPOLL_CTL_DEL, rc.clientFd, nil)
-	_ = unix.EpollCtl(w.epfd, unix.EPOLL_CTL_DEL, rc.backFd, nil)
-
-	w.mu.Lock()
-	delete(w.conns, rc.clientFd)
-	delete(w.conns, rc.backFd)
-	w.active.Add(-1)
-	w.mu.Unlock()
-
-	rc.close()
-}
-
-func (w *epollWorker) closeAll() {
-	w.mu.Lock()
-	list := make([]*relayConn, 0, len(w.conns)/2)
-	seen := make(map[*relayConn]struct{})
-	for _, rc := range w.conns {
-		if _, ok := seen[rc]; !ok {
-			seen[rc] = struct{}{}
-			list = append(list, rc)
-		}
-	}
-	w.mu.Unlock()
-
-	for _, rc := range list {
-		w.remove(rc)
-	}
-	_ = unix.Close(w.wakeR)
-	_ = unix.Close(w.wakeW)
-	_ = unix.Close(w.epfd)
-}
-
-func (rc *relayConn) close() {
-	_ = unix.Close(rc.clientFd)
-	_ = unix.Close(rc.backFd)
-	if rc.pipeC2B[0] > 0 {
-		_ = unix.Close(rc.pipeC2B[0])
-	}
-	if rc.pipeC2B[1] > 0 {
-		_ = unix.Close(rc.pipeC2B[1])
-	}
-	if rc.pipeB2C[0] > 0 {
-		_ = unix.Close(rc.pipeB2C[0])
-	}
-	if rc.pipeB2C[1] > 0 {
-		_ = unix.Close(rc.pipeB2C[1])
-	}
-}
-
-type ProxyServer struct {
-	listenFd int
-	workers  [workerCount]*epollWorker
-	wg       sync.WaitGroup
-	stopCh   chan struct{}
-	shutdown atomic.Bool
-}
-
-func NewProxyServer(listenAddr string, maxConns int) (*ProxyServer, error) {
-	if !strings.HasPrefix(listenAddr, ":") {
-		listenAddr = ":" + listenAddr
-	}
-	portNum, err := strconv.Atoi(strings.TrimPrefix(listenAddr, ":"))
-	if err != nil || portNum <= 0 || portNum > 65535 {
-		return nil, fmt.Errorf("geçersiz port: %s", listenAddr)
-	}
-
-	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_STREAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, unix.IPPROTO_TCP)
-	if err != nil {
-		return nil, err
-	}
-
-	_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEADDR, 1)
-	_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEPORT, 1)
-
-	sa := &unix.SockaddrInet4{Port: portNum}
-	if err := unix.Bind(fd, sa); err != nil {
-		unix.Close(fd)
-		return nil, err
-	}
-	if err := unix.Listen(fd, 4096); err != nil {
-		unix.Close(fd)
-		return nil, err
-	}
-
-	perWorker := int64(maxConns / workerCount)
-	if perWorker < 1 {
-		perWorker = 1
-	}
-
-	srv := &ProxyServer{
-		listenFd: fd,
-		stopCh:   make(chan struct{}),
-	}
-
-	for i := 0; i < workerCount; i++ {
-		w, wErr := newEpollWorker(i, perWorker)
-		if wErr != nil {
-			for j := 0; j < i; j++ {
-				srv.workers[j].closeAll()
-			}
-			unix.Close(fd)
-			return nil, wErr
-		}
-		srv.workers[i] = w
-	}
-
-	return srv, nil
-}
-
-func (s *ProxyServer) pickWorker() *epollWorker {
-	best := s.workers[0]
-	bestLoad := best.active.Load()
-	for i := 1; i < workerCount; i++ {
-		load := s.workers[i].active.Load()
-		if load < bestLoad {
-			best = s.workers[i]
-			bestLoad = load
-		}
-	}
-	return best
-}
-
-func (s *ProxyServer) Start() {
-	log.Printf("🚀 Epoll Proxy Başlatıldı | Worker: %d | Max Bağlantı: %d", workerCount, int(s.workers[0].maxLoad)*workerCount)
-
-	for i := 0; i < workerCount; i++ {
-		s.wg.Add(1)
-		go s.workers[i].loop(&s.wg, s.stopCh)
-	}
-
-	epfd, err := unix.EpollCreate1(unix.EPOLL_CLOEXEC)
-	if err != nil {
-		log.Printf("Accept epoll hatası: %v", err)
-		return
-	}
-	defer unix.Close(epfd)
-
-	if err := unix.EpollCtl(epfd, unix.EPOLL_CTL_ADD, s.listenFd, &unix.EpollEvent{
-		Events: unix.EPOLLIN,
-		Fd:     int32(s.listenFd),
-	}); err != nil {
-		log.Printf("Listen fd epoll ekleme hatası: %v", err)
-		return
-	}
-
-	events := make([]unix.EpollEvent, 64)
-	for {
-		if s.shutdown.Load() {
-			return
-		}
-		n, err := unix.EpollWait(epfd, events, 100)
-		if err != nil {
-			if err == unix.EINTR {
-				continue
-			}
-			return
-		}
-
-		for i := 0; i < n; i++ {
-			if int(events[i].Fd) != s.listenFd {
-				continue
-			}
-			for {
-				clientFd, _, aErr := unix.Accept4(s.listenFd, unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC)
-				if aErr != nil {
-					if aErr == unix.EAGAIN || aErr == unix.EWOULDBLOCK {
-						break
-					}
-					break
-				}
-				_ = unix.SetsockoptInt(clientFd, unix.IPPROTO_TCP, unix.TCP_NODELAY, 1)
-				go s.bootstrapConnection(clientFd)
-			}
-		}
-	}
-}
-
-func (s *ProxyServer) bootstrapConnection(clientFd int) {
-	buf := bufferPool.Get().([]byte)
-	defer bufferPool.Put(buf)
-
-	deadline := time.Now().Add(3 * time.Second)
-	var total int
-	for total < len(buf) {
-		if time.Now().After(deadline) {
-			_ = unix.Close(clientFd)
-			return
-		}
-		n, err := unix.Read(clientFd, buf[total:])
-		if n > 0 {
-			total += n
-			if bytes.Contains(buf[:total], []byte("\r\n\r\n")) {
-				break
-			}
-			continue
-		}
-		if err == unix.EAGAIN || err == unix.EWOULDBLOCK {
-			time.Sleep(1 * time.Millisecond)
-			continue
-		}
-		_ = unix.Close(clientFd)
-		return
-	}
-
-	host, path := parseRequestTarget(buf[:total])
-	route := resolveRoute(host, path)
-	if route == nil || route.NetAddr == "" {
-		log.Printf("[!] Rota bulunamadı: fd=%d host=%q path=%q", clientFd, host, path)
-		_ = unix.Close(clientFd)
-		return
-	}
-
-	var backFd int
-	var err error
-	switch route.NetType {
-	case "tcp":
-		backFd, err = dialTCPv4(route.NetAddr)
-	case "unix":
-		backFd, err = dialUnixSocket(route.NetAddr)
-	default:
-		log.Printf("[!] Desteklenmeyen NetType: %q (target=%q)", route.NetType, route.Target)
-		_ = unix.Close(clientFd)
-		return
-	}
-
-	if err != nil {
-		log.Printf("[!] Backend bağlantı hatası (%s://%s): %v", route.NetType, route.NetAddr, err)
-		_ = unix.Close(clientFd)
-		return
-	}
-
-	written := 0
-	for written < total {
-		if time.Now().After(deadline) {
-			log.Printf("[!] Backend yazma zaman aşımı (%s://%s)", route.NetType, route.NetAddr)
-			_ = unix.Close(clientFd)
-			_ = unix.Close(backFd)
-			return
-		}
-		nw, wErr := unix.Write(backFd, buf[written:total])
-		if nw > 0 {
-			written += nw
-			continue
-		}
-		if wErr == unix.EAGAIN || wErr == unix.EWOULDBLOCK || wErr == unix.ENOTCONN {
-			time.Sleep(1 * time.Millisecond)
-			continue
-		}
-		log.Printf("[!] Backend yazma hatası (%s://%s): %v", route.NetType, route.NetAddr, wErr)
-		_ = unix.Close(clientFd)
-		_ = unix.Close(backFd)
-		return
-	}
-
-	rc := &relayConn{
-		clientFd:    clientFd,
-		backFd:      backFd,
-		// Aktif rotayı bağlantıda saklayarak sonraki keep-alive isteklerinde hedef değişimini denetler
-		activeRoute: route,
-	}
-	w := s.pickWorker()
-	rc.worker = w
-	if err := w.register(rc); err != nil {
-		log.Printf("[!] Worker kayıt hatası: %v", err)
-		_ = unix.Close(clientFd)
-		_ = unix.Close(backFd)
-		return
-	}
-
-	log.Printf("[ROUTE] clientFd=%d -> backFd=%d | host=%q path=%q | pattern=%q -> %s",
-		clientFd, backFd, host, path, route.Pattern, route.Target)
-}
-
-func dialUnixSocket(socketPath string) (int, error) {
-	if len(socketPath) >= len(unix.RawSockaddrUnix{}.Path) {
-		return -1, errors.New("unix socket yolu çok uzun")
-	}
-	fd, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, 0)
-	if err != nil {
-		return -1, err
-	}
-	sa := &unix.SockaddrUnix{Name: socketPath}
-	if err := unix.Connect(fd, sa); err != nil && err != unix.EINPROGRESS {
-		unix.Close(fd)
-		return -1, err
-	}
-	return fd, nil
-}
-
-func dialTCPv4(addr string) (int, error) {
-	host, portStr, ok := strings.Cut(addr, ":")
-	if !ok {
-		return -1, errors.New("geçersiz adres")
-	}
-	port, err := strconv.Atoi(portStr)
-	if err != nil {
-		return -1, err
-	}
-	ip4 := strings.Split(host, ".")
-	if len(ip4) != 4 {
-		host = "127.0.0.1"
-		ip4 = []string{"127", "0", "0", "1"}
-	}
-	var b0, b1, b2, b3 int
-	if _, err := fmt.Sscanf(strings.Join(ip4, "."), "%d.%d.%d.%d", &b0, &b1, &b2, &b3); err != nil {
-		return -1, err
-	}
-
-	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_STREAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, unix.IPPROTO_TCP)
-	if err != nil {
-		return -1, err
-	}
-	_ = unix.SetsockoptInt(fd, unix.IPPROTO_TCP, unix.TCP_NODELAY, 1)
-
-	sa := &unix.SockaddrInet4{
-		Port: port,
-		Addr: [4]byte{byte(b0), byte(b1), byte(b2), byte(b3)},
-	}
-	if err := unix.Connect(fd, sa); err != nil && err != unix.EINPROGRESS {
-		unix.Close(fd)
-		return -1, err
-	}
-	return fd, nil
-}
-
-func (s *ProxyServer) Stop() {
-	if !s.shutdown.CompareAndSwap(false, true) {
-		return
-	}
-	close(s.stopCh)
-	_ = unix.Close(s.listenFd)
-	log.Println("🛑 Sunucu durduruluyor, 16 epoll worker kapatılıyor...")
-	s.wg.Wait()
-	log.Println("👋 Sunucu güvenli bir şekilde kapatıldı.")
-}
-
-func printUsage() {
-	log.Println("USAGE:")
-	log.Println("  port=[1881] router=[router.json] max=[4000]")
-}
-
-func main() {
-	port := argument("port", "1881")
-	routerFile := argument("router", "router.json")
-
-	maxConnsStr := argument("max", "4000")
-	maxConns, err := strconv.Atoi(maxConnsStr)
-	if err != nil || maxConns <= 0 {
-		maxConns = 4000
-	}
-
-	if err := loadRoutes(routerFile); err != nil {
-		printUsage()
-		log.Fatalf("[X] router dosyası yüklenemedi: %v", err)
-	}
-
-	server, err := NewProxyServer(port, maxConns)
-	if err != nil {
-		printUsage()
-		log.Fatalf("[X] sunucu başlatılamadı: %v", err)
-	}
-
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, syscall.SIGHUP, syscall.SIGINT, syscall.SIGTERM)
-
-	go func() {
-		for sig := range sigChan {
-			switch sig {
-			case syscall.SIGHUP:
-				log.Println("[.] SIGHUP sinyali alındı, router.json yenileniyor...")
-				_ = loadRoutes(routerFile)
-			case syscall.SIGINT, syscall.SIGTERM:
-				log.Println("[.] Kapatma sinyali alındı...")
-				server.Stop()
-				os.Exit(0)
-			}
-		}
-	}()
-
-	server.Start()
+func writeHTTPError(w http.ResponseWriter, status int, message string) {
+	http.Error(w, message+"\nExplorer", status)
 }
 
 func argument(key string, defaults ...string) string {
