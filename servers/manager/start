@@ -1,0 +1,38 @@
+#!/bin/bash
+set -e
+
+read -rsp "Parolayı girin [varsayılan: MASTER]: " PASS
+echo ""
+PASS="${PASS:-MASTER}"
+
+LOG_DIR="/app/.log"
+mkdir -p "$LOG_DIR"
+
+cleanup() {
+  echo ""
+  echo "Süreçler sonlandırılıyor..."
+  kill "$PID_EXPLORER" "$PID_TERMINAL" "$PID_MOTOR" "$PID_LOG_E" "$PID_LOG_T" "$PID_LOG_M" 2>/dev/null || true
+}
+trap cleanup EXIT INT TERM
+
+# Servisleri paralel başlat ve loglarını dosyaya yaz
+sudo /app/complie/explorer port=/app/.socket/explorer.sock pass="$PASS" >"$LOG_DIR/explorer.log" 2>&1 &
+PID_EXPLORER=$!
+
+sudo /app/complie/terminal port=/app/.socket/terminal.sock pass="$PASS" >"$LOG_DIR/terminal.log" 2>&1 &
+PID_TERMINAL=$!
+
+sudo /app/complie/motor port="0.0.0.0:1881" router="/complie/servers/manager/router.json" >"$LOG_DIR/motor.log" 2>&1 &
+PID_MOTOR=$!
+
+# Logları etiketli olarak paralel akıt
+tail -n +1 -F "$LOG_DIR/explorer.log" | sed -u 's/^/[EXPLORER] /' &
+PID_LOG_E=$!
+
+tail -n +1 -F "$LOG_DIR/terminal.log" | sed -u 's/^/[TERMINAL] /' &
+PID_LOG_T=$!
+
+tail -n +1 -F "$LOG_DIR/motor.log" | sed -u 's/^/[MOTOR]    /' &
+PID_LOG_M=$!
+
+wait "$PID_MOTOR"
