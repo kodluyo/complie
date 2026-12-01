@@ -25,13 +25,25 @@ import (
 )
 
 const (
-	spliceChunkSize = 64 * 1024
-	maxHeaderBytes  = 32 * 1024
-	epollBatchSize  = 256
+	spliceChunkSize       = 64 * 1024
+	maxHeaderBytes        = 32 * 1024
+	epollBatchSize        = 256
+	defaultIdleTTL        = 5 * time.Minute
+	sweepInterval         = 10 * time.Second
+	maxSpliceStepsPerTurn  = 4
+	maxPipePoolPerWorker  = 2048
+	defaultMaxPerIP       = 128
+	defaultHandshakeWkr   = 64
+	defaultHandshakeQueue = 512
+	backendDialTimeout    = 500 * time.Millisecond
+	handshakeReadTimeout  = 2 * time.Second
+	handshakeWriteTimeout = 2 * time.Second
 )
 
-var crlf = []byte("\r\n")
-var headerEndSeq = []byte("\r\n\r\n")
+var (
+	crlf         = []byte("\r\n")
+	headerEndSeq = []byte("\r\n\r\n")
+)
 
 var bufferPool = sync.Pool{
 	New: func() any {
@@ -49,7 +61,8 @@ type RouteEntry struct {
 }
 
 type RouterTable struct {
-	routes atomic.Value
+	byHost   atomic.Value // map[string][]RouteEntry
+	fallback atomic.Value // []RouteEntry
 }
 
 var router = &RouterTable{}
@@ -66,7 +79,7 @@ func loadRoutes(filename string) error {
 		return err
 	}
 
-	var newRoutes []RouteEntry
+	var allRoutes []RouteEntry
 
 	for domains, target := range rawMap {
 		for _, domain := range strings.Split(domains, ",") {
@@ -92,7 +105,7 @@ func loadRoutes(filename string) error {
 				}
 			}
 
-			newRoutes = append(newRoutes, RouteEntry{
+			allRoutes = append(allRoutes, RouteEntry{
 				Pattern:    cleaned,
 				Host:       host,
 				PathPrefix: pathPrefix,
@@ -103,15 +116,27 @@ func loadRoutes(filename string) error {
 		}
 	}
 
-	sort.Slice(newRoutes, func(i, j int) bool {
-		if len(newRoutes[i].Pattern) != len(newRoutes[j].Pattern) {
-			return len(newRoutes[i].Pattern) > len(newRoutes[j].Pattern)
+	sort.Slice(allRoutes, func(i, j int) bool {
+		if len(allRoutes[i].Pattern) != len(allRoutes[j].Pattern) {
+			return len(allRoutes[i].Pattern) > len(allRoutes[j].Pattern)
 		}
-		return newRoutes[i].Pattern > newRoutes[j].Pattern
+		return allRoutes[i].Pattern > allRoutes[j].Pattern
 	})
 
-	router.routes.Store(newRoutes)
-	log.Printf("🔄 Rotalar yüklendi. Toplam rota sayısı: %d", len(newRoutes))
+	hostMap := make(map[string][]RouteEntry)
+	var fallbackRoutes []RouteEntry
+
+	for _, entry := range allRoutes {
+		if entry.Host == "" {
+			fallbackRoutes = append(fallbackRoutes, entry)
+		} else {
+			hostMap[entry.Host] = append(hostMap[entry.Host], entry)
+		}
+	}
+
+	router.byHost.Store(hostMap)
+	router.fallback.Store(fallbackRoutes)
+	log.Printf("🔄 Rotalar yüklendi. Toplam rota sayısı: %d", len(allRoutes))
 	return nil
 }
 
@@ -186,61 +211,86 @@ func bytesToString(b []byte) string {
 	return unsafe.String(unsafe.SliceData(b), len(b))
 }
 
-func resolveRoute(host, path string) *RouteEntry {
-	val := router.routes.Load()
-	if val == nil {
-		return nil
-	}
-	routes := val.([]RouteEntry)
-	var fallback *RouteEntry
-
+func matchPrefix(routes []RouteEntry, path string) *RouteEntry {
 	for i := range routes {
 		entry := &routes[i]
-		if entry.Host == "" {
-			if fallback == nil && strings.HasPrefix(path, entry.PathPrefix) {
-				fallback = entry
-			}
-			continue
+		if entry.PathPrefix == "/" || strings.HasPrefix(path, entry.PathPrefix) {
+			return entry
 		}
+	}
+	return nil
+}
 
-		if entry.Host == host {
-			if entry.PathPrefix == "/" || strings.HasPrefix(path, entry.PathPrefix) {
-				return entry
+func resolveRoute(host, path string) *RouteEntry {
+	if host != "" {
+		if val := router.byHost.Load(); val != nil {
+			hostMap := val.(map[string][]RouteEntry)
+			if matched := matchPrefix(hostMap[host], path); matched != nil {
+				return matched
 			}
 		}
 	}
-	return fallback
+
+	if val := router.fallback.Load(); val != nil {
+		fallbackRoutes := val.([]RouteEntry)
+		return matchPrefix(fallbackRoutes, path)
+	}
+
+	return nil
 }
 
 // --- Epoll + Splice Sabit Worker Altyapısı ---
 
+type pipePair struct {
+	r int
+	w int
+}
+
+type fdWatchState struct {
+	readOn  bool
+	writeOn bool
+}
+
+func (s fdWatchState) events() uint32 {
+	var ev uint32 = unix.EPOLLERR | unix.EPOLLHUP
+	if s.readOn {
+		ev |= unix.EPOLLIN
+	}
+	if s.writeOn {
+		ev |= unix.EPOLLOUT
+	}
+	return ev
+}
+
 type streamDir struct {
 	srcFd        int
 	dstFd        int
-	pipeFd       [2]int // Her yön için ayrı pipe çifti: [0]=read, [1]=write
+	pipe         pipePair
 	pipeBuffered int64
 	wantWrite    bool
 	eof          bool
 	wrShutdown   bool
 }
 
-func (d *streamDir) initPipe() error {
+func allocPipePair() (pipePair, error) {
 	var p [2]int
 	if err := unix.Pipe2(p[:], unix.O_CLOEXEC|unix.O_NONBLOCK); err != nil {
-		return err
+		return pipePair{r: -1, w: -1}, err
 	}
-	d.pipeFd = p
-	return nil
+	if _, err := unix.FcntlInt(uintptr(p[1]), unix.F_SETPIPE_SZ, spliceChunkSize); err != nil && !errors.Is(err, unix.EPERM) {
+		_ = unix.Close(p[0])
+		_ = unix.Close(p[1])
+		return pipePair{r: -1, w: -1}, err
+	}
+	return pipePair{r: p[0], w: p[1]}, nil
 }
 
-func (d *streamDir) closePipe() {
-	if d.pipeFd[0] >= 0 {
-		_ = unix.Close(d.pipeFd[0])
-		d.pipeFd[0] = -1
+func closePipePairNow(p pipePair) {
+	if p.r >= 0 {
+		_ = unix.Close(p.r)
 	}
-	if d.pipeFd[1] >= 0 {
-		_ = unix.Close(d.pipeFd[1])
-		d.pipeFd[1] = -1
+	if p.w >= 0 {
+		_ = unix.Close(p.w)
 	}
 }
 
@@ -259,55 +309,50 @@ type streamBinding struct {
 
 type proxiedPair struct {
 	id         uint64
+	clientIP   string
 	clientFd   int
 	backendFd  int
+	server     *ProxyServer
 	worker     *epollWorker
-	c2b        streamDir // client -> backend
-	b2c        streamDir // backend -> client
-	closeOnce  sync.Once
+	c2b        streamDir
+	b2c        streamDir
 	lastActive atomic.Int64
+	closing    atomic.Bool
+	slotOnce   sync.Once
 }
 
 func (p *proxiedPair) touch() {
 	p.lastActive.Store(time.Now().UnixNano())
 }
 
-func (p *proxiedPair) closePair() {
-	p.closeOnce.Do(func() {
-		if p.worker != nil {
-			p.worker.unregisterPair(p)
-		}
-		if p.clientFd >= 0 {
-			_ = unix.Shutdown(p.clientFd, unix.SHUT_RDWR)
-		}
-		if p.backendFd >= 0 {
-			_ = unix.Shutdown(p.backendFd, unix.SHUT_RDWR)
-		}
-		p.c2b.closePipe()
-		p.b2c.closePipe()
-		if p.clientFd >= 0 {
-			_ = unix.Close(p.clientFd)
-			p.clientFd = -1
-		}
-		if p.backendFd >= 0 {
-			_ = unix.Close(p.backendFd)
-			p.backendFd = -1
+func (p *proxiedPair) releaseSlot() {
+	p.slotOnce.Do(func() {
+		if p.server != nil {
+			p.server.releaseConnSlot(p.clientIP)
 		}
 	})
 }
 
 type epollWorker struct {
-	id       int
-	epFd     int
-	wakeFd   int
-	mu       sync.Mutex
+	id          int
+	epFd        int
+	wakeFd      int
+	idleTimeout time.Duration
+
+	pendingMu sync.Mutex
+	pending   []*proxiedPair
+
+	closeCh chan *proxiedPair
+
+	// Aşağıdaki alanlar yalnızca worker goroutine'i tarafından okunur/yazılır (race-free).
 	pairs    map[uint64]*proxiedPair
 	fdMap    map[int]streamBinding
-	pending  []*proxiedPair
+	fdStates map[int]fdWatchState
+	pipePool []pipePair
 	shutdown atomic.Bool
 }
 
-func newEpollWorker(id int) (*epollWorker, error) {
+func newEpollWorker(id int, idleTimeout time.Duration, queueCap int) (*epollWorker, error) {
 	epFd, err := unix.EpollCreate1(unix.EPOLL_CLOEXEC)
 	if err != nil {
 		return nil, err
@@ -329,12 +374,20 @@ func newEpollWorker(id int) (*epollWorker, error) {
 		return nil, err
 	}
 
+	if queueCap < 1024 {
+		queueCap = 1024
+	}
+
 	return &epollWorker{
-		id:     id,
-		epFd:   epFd,
-		wakeFd: wakeFd,
-		pairs:  make(map[uint64]*proxiedPair, 512),
-		fdMap:  make(map[int]streamBinding, 1024),
+		id:          id,
+		epFd:        epFd,
+		wakeFd:      wakeFd,
+		idleTimeout: idleTimeout,
+		closeCh:     make(chan *proxiedPair, queueCap),
+		pairs:       make(map[uint64]*proxiedPair, 512),
+		fdMap:       make(map[int]streamBinding, 1024),
+		fdStates:    make(map[int]fdWatchState, 1024),
+		pipePool:    make([]pipePair, 0, 256),
 	}, nil
 }
 
@@ -356,133 +409,197 @@ func (w *epollWorker) drainWakeup() {
 
 func (w *epollWorker) enqueue(p *proxiedPair) {
 	p.worker = w
-	w.mu.Lock()
+	w.pendingMu.Lock()
 	w.pending = append(w.pending, p)
-	w.mu.Unlock()
+	w.pendingMu.Unlock()
 	w.wakeup()
 }
 
-func (w *epollWorker) unregisterPair(p *proxiedPair) {
+func (w *epollWorker) getPipe() (pipePair, error) {
+	if n := len(w.pipePool); n > 0 {
+		p := w.pipePool[n-1]
+		w.pipePool[n-1] = pipePair{r: -1, w: -1}
+		w.pipePool = w.pipePool[:n-1]
+		return p, nil
+	}
+	return allocPipePair()
+}
+
+func (w *epollWorker) recyclePipe(p pipePair, buffered int64) {
+	if p.r < 0 || p.w < 0 {
+		return
+	}
+	if buffered == 0 && len(w.pipePool) < maxPipePoolPerWorker {
+		w.pipePool = append(w.pipePool, p)
+		return
+	}
+	closePipePairNow(p)
+}
+
+func (w *epollWorker) drainPipePool() {
+	for _, p := range w.pipePool {
+		closePipePairNow(p)
+	}
+	w.pipePool = nil
+}
+
+func (w *epollWorker) applyFdWatch(fd int, next fdWatchState) {
+	if fd < 0 {
+		return
+	}
+	prev, exists := w.fdStates[fd]
+	if !exists {
+		if !next.readOn && !next.writeOn {
+			return
+		}
+		ev := unix.EpollEvent{
+			Events: next.events(),
+			Fd:     int32(fd),
+		}
+		if err := unix.EpollCtl(w.epFd, unix.EPOLL_CTL_ADD, fd, &ev); err == nil {
+			w.fdStates[fd] = next
+		}
+		return
+	}
+
+	if prev == next {
+		return
+	}
+
+	if !next.readOn && !next.writeOn {
+		_ = unix.EpollCtl(w.epFd, unix.EPOLL_CTL_DEL, fd, nil)
+		delete(w.fdStates, fd)
+		return
+	}
+
+	ev := unix.EpollEvent{
+		Events: next.events(),
+		Fd:     int32(fd),
+	}
+	if err := unix.EpollCtl(w.epFd, unix.EPOLL_CTL_MOD, fd, &ev); err == nil {
+		w.fdStates[fd] = next
+	}
+}
+
+func (w *epollWorker) setReadWatch(fd int, enabled bool) {
+	st := w.fdStates[fd]
+	st.readOn = enabled
+	w.applyFdWatch(fd, st)
+}
+
+func (w *epollWorker) setWriteWatch(fd int, enabled bool) {
+	st := w.fdStates[fd]
+	st.writeOn = enabled
+	w.applyFdWatch(fd, st)
+}
+
+func (w *epollWorker) finalizeClosePair(p *proxiedPair) {
+	p.closing.Store(true)
+	p.releaseSlot()
+
+	delete(w.pairs, p.id)
+
 	if p.clientFd >= 0 {
 		_ = unix.EpollCtl(w.epFd, unix.EPOLL_CTL_DEL, p.clientFd, nil)
+		delete(w.fdMap, p.clientFd)
+		delete(w.fdStates, p.clientFd)
+		_ = unix.Shutdown(p.clientFd, unix.SHUT_RDWR)
+		_ = unix.Close(p.clientFd)
+		p.clientFd = -1
 	}
+
 	if p.backendFd >= 0 {
 		_ = unix.EpollCtl(w.epFd, unix.EPOLL_CTL_DEL, p.backendFd, nil)
-	}
-
-	w.mu.Lock()
-	delete(w.pairs, p.id)
-	if p.clientFd >= 0 {
-		delete(w.fdMap, p.clientFd)
-	}
-	if p.backendFd >= 0 {
 		delete(w.fdMap, p.backendFd)
+		delete(w.fdStates, p.backendFd)
+		_ = unix.Shutdown(p.backendFd, unix.SHUT_RDWR)
+		_ = unix.Close(p.backendFd)
+		p.backendFd = -1
 	}
-	w.mu.Unlock()
+
+	w.recyclePipe(p.c2b.pipe, p.c2b.pipeBuffered)
+	p.c2b.pipe = pipePair{r: -1, w: -1}
+	p.c2b.pipeBuffered = 0
+
+	w.recyclePipe(p.b2c.pipe, p.b2c.pipeBuffered)
+	p.b2c.pipe = pipePair{r: -1, w: -1}
+	p.b2c.pipeBuffered = 0
 }
 
-func (w *epollWorker) addPairFds(p *proxiedPair) error {
-	if err := p.c2b.initPipe(); err != nil {
-		return err
+func (w *epollWorker) drainCloseQueue() {
+	for {
+		select {
+		case p := <-w.closeCh:
+			w.finalizeClosePair(p)
+		default:
+			return
+		}
 	}
-	if err := p.b2c.initPipe(); err != nil {
-		p.c2b.closePipe()
-		return err
-	}
-
-	c2bBind := streamBinding{pair: p, dir: 1, d: &p.c2b}
-	b2cBind := streamBinding{pair: p, dir: 2, d: &p.b2c}
-
-	evC2B := unix.EpollEvent{
-		Events: unix.EPOLLIN | unix.EPOLLERR | unix.EPOLLHUP,
-		Fd:     int32(p.clientFd),
-	}
-	evB2C := unix.EpollEvent{
-		Events: unix.EPOLLIN | unix.EPOLLERR | unix.EPOLLHUP,
-		Fd:     int32(p.backendFd),
-	}
-
-	if err := unix.EpollCtl(w.epFd, unix.EPOLL_CTL_ADD, p.clientFd, &evC2B); err != nil {
-		p.c2b.closePipe()
-		p.b2c.closePipe()
-		return err
-	}
-	if err := unix.EpollCtl(w.epFd, unix.EPOLL_CTL_ADD, p.backendFd, &evB2C); err != nil {
-		_ = unix.EpollCtl(w.epFd, unix.EPOLL_CTL_DEL, p.clientFd, nil)
-		p.c2b.closePipe()
-		p.b2c.closePipe()
-		return err
-	}
-
-	w.mu.Lock()
-	w.fdMap[p.clientFd] = c2bBind
-	w.fdMap[p.backendFd] = b2cBind
-	w.pairs[p.id] = p
-	w.mu.Unlock()
-	return nil
-}
-
-func (w *epollWorker) modDstWatch(d *streamDir, wantOut bool) error {
-	if d.dstFd < 0 {
-		return nil
-	}
-	var events uint32 = unix.EPOLLERR | unix.EPOLLHUP
-	if wantOut {
-		events |= unix.EPOLLOUT
-	} else {
-		events |= unix.EPOLLIN
-	}
-	ev := unix.EpollEvent{
-		Events: events,
-		Fd:     int32(d.dstFd),
-	}
-	return unix.EpollCtl(w.epFd, unix.EPOLL_CTL_MOD, d.dstFd, &ev)
 }
 
 func (w *epollWorker) attachPending() {
-	w.mu.Lock()
+	w.pendingMu.Lock()
 	if len(w.pending) == 0 {
-		w.mu.Unlock()
+		w.pendingMu.Unlock()
 		return
 	}
 	batch := w.pending
 	w.pending = nil
-	w.mu.Unlock()
+	w.pendingMu.Unlock()
 
 	for _, p := range batch {
-		if w.shutdown.Load() {
-			p.closePair()
+		if w.shutdown.Load() || p.closing.Load() {
+			w.finalizeClosePair(p)
 			continue
 		}
 
 		_ = unix.SetNonblock(p.clientFd, true)
 		_ = unix.SetNonblock(p.backendFd, true)
 
-		if err := w.addPairFds(p); err != nil {
-			p.closePair()
+		c2bPipe, err := w.getPipe()
+		if err != nil {
+			w.finalizeClosePair(p)
+			continue
+		}
+		b2cPipe, err := w.getPipe()
+		if err != nil {
+			w.recyclePipe(c2bPipe, 0)
+			w.finalizeClosePair(p)
 			continue
 		}
 
+		p.c2b.pipe = c2bPipe
+		p.b2c.pipe = b2cPipe
+
+		w.pairs[p.id] = p
+		w.fdMap[p.clientFd] = streamBinding{pair: p, dir: 1, d: &p.c2b}
+		w.fdMap[p.backendFd] = streamBinding{pair: p, dir: 2, d: &p.b2c}
+
+		w.setReadWatch(p.clientFd, true)
+		w.setReadWatch(p.backendFd, true)
+
 		w.stepDirection(p, 1, &p.c2b)
-		w.stepDirection(p, 2, &p.b2c)
+		if !p.closing.Load() {
+			w.stepDirection(p, 2, &p.b2c)
+		}
 	}
 }
 
 func (w *epollWorker) flushPipeToDst(p *proxiedPair, d *streamDir) bool {
 	for d.pipeBuffered > 0 {
-		n, err := unix.Splice(d.pipeFd[0], nil, d.dstFd, nil, int(d.pipeBuffered), unix.SPLICE_F_NONBLOCK)
+		n, err := unix.Splice(d.pipe.r, nil, d.dstFd, nil, int(d.pipeBuffered), unix.SPLICE_F_NONBLOCK)
 		if err == unix.EAGAIN || err == unix.EWOULDBLOCK {
 			d.wantWrite = true
-			_ = w.modDstWatch(d, true)
+			w.setWriteWatch(d.dstFd, true)
 			return false
 		}
 		if err != nil {
-			p.closePair()
+			w.finalizeClosePair(p)
 			return false
 		}
 		if n == 0 {
 			d.wantWrite = true
-			_ = w.modDstWatch(d, true)
+			w.setWriteWatch(d.dstFd, true)
 			return false
 		}
 		d.pipeBuffered -= int64(n)
@@ -491,7 +608,11 @@ func (w *epollWorker) flushPipeToDst(p *proxiedPair, d *streamDir) bool {
 
 	if d.wantWrite {
 		d.wantWrite = false
-		_ = w.modDstWatch(d, false)
+		w.setWriteWatch(d.dstFd, false)
+	}
+
+	if !d.eof && d.pipeBuffered < spliceChunkSize {
+		w.setReadWatch(d.srcFd, true)
 	}
 
 	if d.eof && d.pipeBuffered == 0 {
@@ -502,8 +623,8 @@ func (w *epollWorker) flushPipeToDst(p *proxiedPair, d *streamDir) bool {
 
 func (w *epollWorker) stepDirection(p *proxiedPair, dir uint8, d *streamDir) {
 	_ = dir
-	if w.shutdown.Load() {
-		p.closePair()
+	if w.shutdown.Load() || p.closing.Load() {
+		w.finalizeClosePair(p)
 		return
 	}
 
@@ -512,20 +633,24 @@ func (w *epollWorker) stepDirection(p *proxiedPair, dir uint8, d *streamDir) {
 	}
 
 	if d.eof {
+		w.setReadWatch(d.srcFd, false)
 		return
 	}
 
-	for d.pipeBuffered < spliceChunkSize {
-		n, err := unix.Splice(d.srcFd, nil, d.pipeFd[1], nil, spliceChunkSize-int(d.pipeBuffered), unix.SPLICE_F_NONBLOCK)
+	steps := 0
+	for d.pipeBuffered < spliceChunkSize && steps < maxSpliceStepsPerTurn {
+		steps++
+		n, err := unix.Splice(d.srcFd, nil, d.pipe.w, nil, spliceChunkSize-int(d.pipeBuffered), unix.SPLICE_F_NONBLOCK)
 		if err == unix.EAGAIN || err == unix.EWOULDBLOCK {
 			return
 		}
 		if err != nil {
-			p.closePair()
+			w.finalizeClosePair(p)
 			return
 		}
 		if n == 0 {
 			d.eof = true
+			w.setReadWatch(d.srcFd, false)
 			if d.pipeBuffered == 0 {
 				d.shutdownWriteOnce()
 			}
@@ -538,6 +663,40 @@ func (w *epollWorker) stepDirection(p *proxiedPair, dir uint8, d *streamDir) {
 			return
 		}
 	}
+
+	if d.pipeBuffered >= spliceChunkSize {
+		w.setReadWatch(d.srcFd, false)
+	}
+}
+
+func (w *epollWorker) sweepIdle() {
+	if w.idleTimeout <= 0 {
+		return
+	}
+	cutoff := time.Now().Add(-w.idleTimeout).UnixNano()
+
+	var stale []*proxiedPair
+	for _, p := range w.pairs {
+		if p.lastActive.Load() < cutoff {
+			stale = append(stale, p)
+		}
+	}
+
+	for _, p := range stale {
+		w.finalizeClosePair(p)
+	}
+}
+
+func (w *epollWorker) closeAllActive() {
+	active := make([]*proxiedPair, 0, len(w.pairs))
+	for _, p := range w.pairs {
+		active = append(active, p)
+	}
+	for _, p := range active {
+		w.finalizeClosePair(p)
+	}
+	w.drainCloseQueue()
+	w.drainPipePool()
 }
 
 func (w *epollWorker) run(wg *sync.WaitGroup) {
@@ -548,19 +707,13 @@ func (w *epollWorker) run(wg *sync.WaitGroup) {
 	}()
 
 	events := make([]unix.EpollEvent, epollBatchSize)
+	lastSweep := time.Now()
 
 	for {
-		if w.shutdown.Load() {
-			w.mu.Lock()
-			activePairs := make([]*proxiedPair, 0, len(w.pairs))
-			for _, p := range w.pairs {
-				activePairs = append(activePairs, p)
-			}
-			w.mu.Unlock()
+		w.drainCloseQueue()
 
-			for _, p := range activePairs {
-				p.closePair()
-			}
+		if w.shutdown.Load() {
+			w.closeAllActive()
 			return
 		}
 
@@ -570,6 +723,7 @@ func (w *epollWorker) run(wg *sync.WaitGroup) {
 				continue
 			}
 			log.Printf("worker %d epoll_wait hatası: %v", w.id, err)
+			w.closeAllActive()
 			return
 		}
 
@@ -579,27 +733,47 @@ func (w *epollWorker) run(wg *sync.WaitGroup) {
 			if fd == w.wakeFd {
 				w.drainWakeup()
 				w.attachPending()
+				w.drainCloseQueue()
 				continue
 			}
 
-			w.mu.Lock()
 			bind, ok := w.fdMap[fd]
-			w.mu.Unlock()
-			if !ok || bind.pair == nil || bind.d == nil {
+			if !ok || bind.pair == nil || bind.d == nil || bind.pair.closing.Load() {
 				continue
 			}
 
 			if ev.Events&unix.EPOLLERR != 0 {
-				bind.pair.closePair()
+				w.finalizeClosePair(bind.pair)
 				continue
 			}
 
 			if ev.Events&unix.EPOLLHUP != 0 && ev.Events&unix.EPOLLIN == 0 && ev.Events&unix.EPOLLOUT == 0 {
-				bind.pair.closePair()
+				w.finalizeClosePair(bind.pair)
 				continue
 			}
 
-			w.stepDirection(bind.pair, bind.dir, bind.d)
+			if ev.Events&unix.EPOLLOUT != 0 {
+				if fd == bind.pair.c2b.dstFd {
+					w.stepDirection(bind.pair, 1, &bind.pair.c2b)
+				}
+				if !bind.pair.closing.Load() && fd == bind.pair.b2c.dstFd {
+					w.stepDirection(bind.pair, 2, &bind.pair.b2c)
+				}
+			}
+
+			if !bind.pair.closing.Load() && (ev.Events&unix.EPOLLIN != 0 || ev.Events&unix.EPOLLHUP != 0) {
+				if fd == bind.pair.c2b.srcFd {
+					w.stepDirection(bind.pair, 1, &bind.pair.c2b)
+				}
+				if !bind.pair.closing.Load() && fd == bind.pair.b2c.srcFd {
+					w.stepDirection(bind.pair, 2, &bind.pair.b2c)
+				}
+			}
+		}
+
+		if time.Since(lastSweep) >= sweepInterval {
+			lastSweep = time.Now()
+			w.sweepIdle()
 		}
 	}
 }
@@ -611,17 +785,34 @@ func (w *epollWorker) stop() {
 
 // --- ProxyServer ---
 
-type ProxyServer struct {
-	listener net.Listener
-	limiter  chan struct{}
-	workers  []*epollWorker
-	workerRR atomic.Uint64
-	pairSeq  atomic.Uint64
-	wg       sync.WaitGroup
-	shutdown atomic.Bool
+type handshakeJob struct {
+	conn net.Conn
+	ip   string
 }
 
-func NewProxyServer(listenAddr string, maxConns int, numWorkers int) (*ProxyServer, error) {
+type ProxyServer struct {
+	listener     net.Listener
+	limiter      chan struct{}
+	maxPerIP     int
+	ipConns      sync.Map // map[string]*atomic.Int32
+	handshakeCh  chan handshakeJob
+	numHSWorkers int
+	workers      []*epollWorker
+	workerRR     atomic.Uint64
+	pairSeq      atomic.Uint64
+	wg           sync.WaitGroup
+	shutdown     atomic.Bool
+}
+
+func NewProxyServer(
+	listenAddr string,
+	maxConns int,
+	maxPerIP int,
+	numWorkers int,
+	numHSWorkers int,
+	hsQueueSize int,
+	idleTimeout time.Duration,
+) (*ProxyServer, error) {
 	if !strings.HasPrefix(listenAddr, ":") {
 		listenAddr = ":" + listenAddr
 	}
@@ -648,9 +839,21 @@ func NewProxyServer(listenAddr string, maxConns int, numWorkers int) (*ProxyServ
 		}
 	}
 
+	if numHSWorkers <= 0 {
+		numHSWorkers = defaultHandshakeWkr
+	}
+	if hsQueueSize <= 0 {
+		hsQueueSize = defaultHandshakeQueue
+	}
+
+	queueCap := maxConns
+	if queueCap < 1024 {
+		queueCap = 1024
+	}
+
 	workers := make([]*epollWorker, 0, numWorkers)
 	for i := 0; i < numWorkers; i++ {
-		w, err := newEpollWorker(i)
+		w, err := newEpollWorker(i, idleTimeout, queueCap)
 		if err != nil {
 			for _, prev := range workers {
 				prev.stop()
@@ -662,10 +865,70 @@ func NewProxyServer(listenAddr string, maxConns int, numWorkers int) (*ProxyServ
 	}
 
 	return &ProxyServer{
-		listener: listener,
-		limiter:  make(chan struct{}, maxConns),
-		workers:  workers,
+		listener:     listener,
+		limiter:      make(chan struct{}, maxConns),
+		maxPerIP:     maxPerIP,
+		handshakeCh:  make(chan handshakeJob, hsQueueSize),
+		numHSWorkers: numHSWorkers,
+		workers:      workers,
 	}, nil
+}
+
+func extractClientIP(conn net.Conn) string {
+	if conn == nil || conn.RemoteAddr() == nil {
+		return ""
+	}
+	host, _, err := net.SplitHostPort(conn.RemoteAddr().String())
+	if err != nil {
+		return conn.RemoteAddr().String()
+	}
+	return host
+}
+
+func (s *ProxyServer) acquireConnSlot(ip string) bool {
+	select {
+	case s.limiter <- struct{}{}:
+	default:
+		return false
+	}
+
+	if s.maxPerIP > 0 && ip != "" {
+		val, _ := s.ipConns.LoadOrStore(ip, &atomic.Int32{})
+		cnt := val.(*atomic.Int32)
+		if cnt.Add(1) > int32(s.maxPerIP) {
+			cnt.Add(-1)
+			<-s.limiter
+			return false
+		}
+	}
+	return true
+}
+
+func (s *ProxyServer) releaseConnSlot(ip string) {
+	if s.maxPerIP > 0 && ip != "" {
+		if val, ok := s.ipConns.Load(ip); ok {
+			cnt := val.(*atomic.Int32)
+			if cnt.Add(-1) <= 0 {
+				s.ipConns.Delete(ip)
+			}
+		}
+	}
+	select {
+	case <-s.limiter:
+	default:
+	}
+}
+
+func (s *ProxyServer) handshakeWorkerLoop() {
+	defer s.wg.Done()
+	for job := range s.handshakeCh {
+		if s.shutdown.Load() {
+			_ = job.conn.Close()
+			s.releaseConnSlot(job.ip)
+			continue
+		}
+		s.handleHandshakeAndRoute(job.conn, job.ip)
+	}
 }
 
 func (s *ProxyServer) Start() {
@@ -674,14 +937,25 @@ func (s *ProxyServer) Start() {
 		go w.run(&s.wg)
 	}
 
-	log.Printf("🚀 Epoll+Splice Proxy Başlatıldı | Adres: %s | Workers: %d | Max Bağlantı: %d",
-		s.listener.Addr().String(), len(s.workers), cap(s.limiter))
+	for i := 0; i < s.numHSWorkers; i++ {
+		s.wg.Add(1)
+		go s.handshakeWorkerLoop()
+	}
+
+	log.Printf("🚀 Epoll+Splice Proxy Başlatıldı | Adres: %s | EpollWorkers: %d | HSWorkers: %d | Max Bağlantı: %d | Max/IP: %d",
+		s.listener.Addr().String(), len(s.workers), s.numHSWorkers, cap(s.limiter), s.maxPerIP)
 
 	for {
 		clientConn, err := s.listener.Accept()
 		if err != nil {
 			if s.shutdown.Load() {
 				return
+			}
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() {
+				time.Sleep(10 * time.Millisecond)
+			} else if errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) {
+				time.Sleep(25 * time.Millisecond)
 			}
 			log.Printf("Bağlantı kabul hatası: %v", err)
 			continue
@@ -691,18 +965,17 @@ func (s *ProxyServer) Start() {
 			_ = tcpConn.SetNoDelay(true)
 		}
 
+		ip := extractClientIP(clientConn)
+		if !s.acquireConnSlot(ip) {
+			_ = clientConn.Close()
+			continue
+		}
+
 		select {
-		case s.limiter <- struct{}{}:
-			s.wg.Add(1)
-			go func(conn net.Conn) {
-				defer func() {
-					<-s.limiter
-					s.wg.Done()
-				}()
-				s.handleHandshakeAndRoute(conn)
-			}(clientConn)
+		case s.handshakeCh <- handshakeJob{conn: clientConn, ip: ip}:
 		default:
 			_ = clientConn.Close()
+			s.releaseConnSlot(ip)
 		}
 	}
 }
@@ -710,6 +983,7 @@ func (s *ProxyServer) Start() {
 func (s *ProxyServer) Stop() {
 	s.shutdown.Store(true)
 	_ = s.listener.Close()
+	close(s.handshakeCh)
 	for _, w := range s.workers {
 		w.stop()
 	}
@@ -729,13 +1003,13 @@ func readInitialRequest(conn net.Conn, buf []byte) (int, error) {
 			}
 		}
 		if err != nil {
-			if total > 0 {
+			if total > 0 && bytes.Contains(buf[:total], headerEndSeq) {
 				return total, nil
 			}
 			return total, err
 		}
 	}
-	return total, nil
+	return total, errors.New("header exceeds maxHeaderBytes")
 }
 
 func extractRawFd(conn net.Conn) (int, error) {
@@ -764,8 +1038,15 @@ func extractRawFd(conn net.Conn) (int, error) {
 	return dupFd, nil
 }
 
-func (s *ProxyServer) handleHandshakeAndRoute(clientConn net.Conn) {
-	_ = clientConn.SetReadDeadline(time.Now().Add(5 * time.Second))
+func (s *ProxyServer) handleHandshakeAndRoute(clientConn net.Conn, clientIP string) {
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			s.releaseConnSlot(clientIP)
+		}
+	}()
+
+	_ = clientConn.SetReadDeadline(time.Now().Add(handshakeReadTimeout))
 
 	buf := bufferPool.Get().([]byte)
 	defer bufferPool.Put(buf)
@@ -788,7 +1069,7 @@ func (s *ProxyServer) handleHandshakeAndRoute(clientConn net.Conn) {
 
 	_ = clientConn.SetReadDeadline(time.Time{})
 
-	backendConn, err := net.DialTimeout(route.NetType, route.NetAddr, 2*time.Second)
+	backendConn, err := net.DialTimeout(route.NetType, route.NetAddr, backendDialTimeout)
 	if err != nil {
 		_ = clientConn.Close()
 		return
@@ -799,7 +1080,7 @@ func (s *ProxyServer) handleHandshakeAndRoute(clientConn net.Conn) {
 	}
 
 	if !isWS {
-		_ = backendConn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		_ = backendConn.SetWriteDeadline(time.Now().Add(handshakeWriteTimeout))
 	}
 	if _, err := backendConn.Write(buf[:n]); err != nil {
 		_ = backendConn.Close()
@@ -829,39 +1110,51 @@ func (s *ProxyServer) handleHandshakeAndRoute(clientConn net.Conn) {
 
 	pair := &proxiedPair{
 		id:        s.pairSeq.Add(1),
+		clientIP:  clientIP,
 		clientFd:  clientFd,
 		backendFd: backendFd,
+		server:    s,
 		worker:    worker,
 		c2b: streamDir{
-			srcFd:  clientFd,
-			dstFd:  backendFd,
-			pipeFd: [2]int{-1, -1},
+			srcFd: clientFd,
+			dstFd: backendFd,
+			pipe:  pipePair{r: -1, w: -1},
 		},
 		b2c: streamDir{
-			srcFd:  backendFd,
-			dstFd:  clientFd,
-			pipeFd: [2]int{-1, -1},
+			srcFd: backendFd,
+			dstFd: clientFd,
+			pipe:  pipePair{r: -1, w: -1},
 		},
 	}
 	pair.touch()
 
+	handedOff = true
 	worker.enqueue(pair)
 }
 
 func printUsage() {
 	log.Println("USAGE:")
-	log.Println("  port=[1881] router=[router.json] max=[4000] workers=[CPU]")
+	log.Println("  port=[1881] router=[router.json] max=[4000] perip=[128] workers=[CPU] hsw=[64] hsq=[512] idle=[5m]")
 }
 
 func main() {
 	port := argument("port", "1881")
 	routerFile := argument("router", "router.json")
 	maxConnsStr := argument("max", "4000")
+	perIPStr := argument("perip", strconv.Itoa(defaultMaxPerIP))
 	workersStr := argument("workers", "0")
+	hswStr := argument("hsw", strconv.Itoa(defaultHandshakeWkr))
+	hsqStr := argument("hsq", strconv.Itoa(defaultHandshakeQueue))
+	idleStr := argument("idle", defaultIdleTTL.String())
 
 	maxConns, err := strconv.Atoi(maxConnsStr)
 	if err != nil || maxConns <= 0 {
 		maxConns = 4000
+	}
+
+	maxPerIP, err := strconv.Atoi(perIPStr)
+	if err != nil || maxPerIP < 0 {
+		maxPerIP = defaultMaxPerIP
 	}
 
 	numWorkers, err := strconv.Atoi(workersStr)
@@ -869,12 +1162,27 @@ func main() {
 		numWorkers = 0
 	}
 
+	numHSWorkers, err := strconv.Atoi(hswStr)
+	if err != nil || numHSWorkers <= 0 {
+		numHSWorkers = defaultHandshakeWkr
+	}
+
+	hsQueueSize, err := strconv.Atoi(hsqStr)
+	if err != nil || hsQueueSize <= 0 {
+		hsQueueSize = defaultHandshakeQueue
+	}
+
+	idleTimeout, err := time.ParseDuration(idleStr)
+	if err != nil || idleTimeout < 0 {
+		idleTimeout = defaultIdleTTL
+	}
+
 	if err := loadRoutes(routerFile); err != nil {
 		printUsage()
 		log.Fatalf("[X] router dosyası yüklenemedi: %v", err)
 	}
 
-	server, err := NewProxyServer(port, maxConns, numWorkers)
+	server, err := NewProxyServer(port, maxConns, maxPerIP, numWorkers, numHSWorkers, hsQueueSize, idleTimeout)
 	if err != nil {
 		printUsage()
 		log.Fatalf("[X] sunucu başlatılamadı: %v", err)
