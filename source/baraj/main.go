@@ -8,10 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"net"
 	"os"
 	"os/signal"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -25,28 +23,14 @@ import (
 )
 
 const (
-	spliceChunkSize       = 64 * 1024
-	maxHeaderBytes        = 32 * 1024
-	epollBatchSize        = 256
-	defaultIdleTTL        = 5 * time.Minute
-	sweepInterval         = 10 * time.Second
-	maxSpliceStepsPerTurn  = 4
-	maxPipePoolPerWorker  = 2048
-	defaultHandshakeWkr   = 64
-	defaultHandshakeQueue = 512
-	backendDialTimeout    = 2 * time.Second
-	handshakeReadTimeout  = 10 * time.Second
-	handshakeWriteTimeout = 5 * time.Second
-)
-
-var (
-	crlf         = []byte("\r\n")
-	headerEndSeq = []byte("\r\n\r\n")
+	workerCount = 16
+	maxEpEvents = 256
+	spliceChunk = 64 * 1024
 )
 
 var bufferPool = sync.Pool{
 	New: func() any {
-		return make([]byte, maxHeaderBytes)
+		return make([]byte, 32*1024)
 	},
 }
 
@@ -60,43 +44,10 @@ type RouteEntry struct {
 }
 
 type RouterTable struct {
-	byHost   atomic.Value // map[string][]RouteEntry
-	fallback atomic.Value // []RouteEntry
+	routes atomic.Value
 }
 
 var router = &RouterTable{}
-
-func normalizeHost(h string) string {
-	h = strings.TrimSpace(strings.ToLower(h))
-	if h == "" {
-		return ""
-	}
-	if strings.HasPrefix(h, "[") {
-		if host, _, err := net.SplitHostPort(h); err == nil {
-			return strings.ToLower(host)
-		}
-		return strings.Trim(h, "[]")
-	}
-	if idx := strings.LastIndexByte(h, ':'); idx != -1 {
-		if _, err := strconv.Atoi(h[idx+1:]); err == nil {
-			return h[:idx]
-		}
-	}
-	return h
-}
-
-func normalizePathPrefix(p string) string {
-	if p == "" || p == "/" {
-		return "/"
-	}
-	if !strings.HasPrefix(p, "/") {
-		p = "/" + p
-	}
-	if len(p) > 1 {
-		p = strings.TrimRight(p, "/")
-	}
-	return p
-}
 
 func loadRoutes(filename string) error {
 	file, err := os.Open(filename)
@@ -110,7 +61,7 @@ func loadRoutes(filename string) error {
 		return err
 	}
 
-	var allRoutes []RouteEntry
+	var newRoutes []RouteEntry
 
 	for domains, target := range rawMap {
 		for _, domain := range strings.Split(domains, ",") {
@@ -119,32 +70,25 @@ func loadRoutes(filename string) error {
 				continue
 			}
 
-			rawHost := cleaned
-			rawPath := "/"
-			if idx := strings.IndexByte(cleaned, '/'); idx != -1 {
-				rawHost = cleaned[:idx]
-				rawPath = cleaned[idx:]
-			}
+			host := cleaned
+			pathPrefix := "/"
 
-			host := normalizeHost(rawHost)
-			pathPrefix := normalizePathPrefix(rawPath)
+			if idx := strings.IndexByte(cleaned, '/'); idx != -1 {
+				host = cleaned[:idx]
+				pathPrefix = cleaned[idx:]
+			}
 
 			netType, netAddr := "", ""
 			if idx := strings.IndexByte(target, ':'); idx != -1 {
-				netType = strings.TrimSpace(target[:idx])
-				netAddr = strings.TrimSpace(target[idx+1:])
-				if netType == "tcp" && !strings.Contains(netAddr, ":") {
+				netType = target[:idx]
+				netAddr = target[idx+1:]
+				if netType == "tcp" {
 					netAddr = "127.0.0.1:" + netAddr
 				}
 			}
 
-			canonicalPattern := host + pathPrefix
-			if pathPrefix == "/" && !strings.Contains(cleaned, "/") {
-				canonicalPattern = host + "/"
-			}
-
-			allRoutes = append(allRoutes, RouteEntry{
-				Pattern:    canonicalPattern,
+			newRoutes = append(newRoutes, RouteEntry{
+				Pattern:    cleaned,
 				Host:       host,
 				PathPrefix: pathPrefix,
 				Target:     target,
@@ -154,1099 +98,1026 @@ func loadRoutes(filename string) error {
 		}
 	}
 
-	sort.Slice(allRoutes, func(i, j int) bool {
-		if len(allRoutes[i].PathPrefix) != len(allRoutes[j].PathPrefix) {
-			return len(allRoutes[i].PathPrefix) > len(allRoutes[j].PathPrefix)
+	sort.Slice(newRoutes, func(i, j int) bool {
+		if len(newRoutes[i].Pattern) != len(newRoutes[j].Pattern) {
+			return len(newRoutes[i].Pattern) > len(newRoutes[j].Pattern)
 		}
-		if len(allRoutes[i].Pattern) != len(allRoutes[j].Pattern) {
-			return len(allRoutes[i].Pattern) > len(allRoutes[j].Pattern)
-		}
-		return allRoutes[i].Pattern < allRoutes[j].Pattern
+		return newRoutes[i].Pattern > newRoutes[j].Pattern
 	})
 
-	hostMap := make(map[string][]RouteEntry)
-	var fallbackRoutes []RouteEntry
-
-	for _, entry := range allRoutes {
-		if entry.Host == "" {
-			fallbackRoutes = append(fallbackRoutes, entry)
-		} else {
-			hostMap[entry.Host] = append(hostMap[entry.Host], entry)
-		}
-	}
-
-	router.byHost.Store(hostMap)
-	router.fallback.Store(fallbackRoutes)
-	log.Printf("🔄 Rotalar yüklendi. Toplam rota sayısı: %d", len(allRoutes))
+	router.routes.Store(newRoutes)
+	log.Printf("🔄 Rotalar yüklendi. Toplam rota sayısı: %d", len(newRoutes))
+	logRoutesTable(newRoutes)
 	return nil
 }
 
-func hasHeaderTokenFold(val, token []byte) bool {
-	val = bytes.TrimSpace(val)
-	for len(val) > 0 {
-		var part []byte
-		if idx := bytes.IndexByte(val, ','); idx != -1 {
-			part = bytes.TrimSpace(val[:idx])
-			val = val[idx+1:]
-		} else {
-			part = val
-			val = nil
-		}
-		if bytes.EqualFold(part, token) {
-			return true
-		}
+func logRoutesTable(routes []RouteEntry) {
+	if len(routes) == 0 {
+		log.Println("⚠️  Yüklü rota bulunamadı.")
+		return
 	}
-	return false
+
+	var b strings.Builder
+	b.WriteString("\nPATTERN                        HOST                 PATH PREFIX    TARGET\n")
+	b.WriteString("-----------------------------------------------------------------------------------------\n")
+
+	for _, r := range routes {
+		host := r.Host
+		if host == "" {
+			host = "*"
+		}
+
+		target := r.Target
+		if r.NetType == "tcp" && r.NetAddr != "" {
+			target = r.NetAddr
+		}
+
+		fmt.Fprintf(&b, "%-30s %-20s %-14s %s\n", r.Pattern, host, r.PathPrefix, target)
+	}
+
+	log.Print(b.String())
 }
 
-func parseRequestTarget(buf []byte) (method string, host string, path string, isWebSocket bool) {
-	idx := bytes.Index(buf, crlf)
+func parseRequestTarget(buf []byte) (host string, path string) {
+	idx := bytes.Index(buf, []byte("\r\n"))
 	if idx == -1 {
-		return "", "", "", false
+		return "", ""
 	}
 	requestLine := buf[:idx]
 
 	firstSpace := bytes.IndexByte(requestLine, ' ')
 	if firstSpace != -1 {
-		method = bytesToString(requestLine[:firstSpace])
-		restLine := requestLine[firstSpace+1:]
-		secondSpace := bytes.IndexByte(restLine, ' ')
+		secondSpace := bytes.IndexByte(requestLine[firstSpace+1:], ' ')
 		if secondSpace != -1 {
-			path = bytesToString(restLine[:secondSpace])
-		} else {
-			path = bytesToString(restLine)
+			path = bytesToString(requestLine[firstSpace+1 : firstSpace+1+secondSpace])
 		}
 	}
 
-	var hasUpgradeWS, hasConnUpgrade bool
 	rest := buf[idx+2:]
 	for {
-		nextLineIdx := bytes.Index(rest, crlf)
+		nextLineIdx := bytes.Index(rest, []byte("\r\n"))
 		if nextLineIdx <= 0 {
 			break
 		}
 		line := rest[:nextLineIdx]
-
-		if colonIdx := bytes.IndexByte(line, ':'); colonIdx != -1 {
-			name := line[:colonIdx]
-			val := line[colonIdx+1:]
-
-			if host == "" && len(name) == 4 && bytes.EqualFold(name, []byte("host")) {
-				host = bytesToString(bytes.TrimSpace(val))
-			} else if !hasUpgradeWS && len(name) == 7 && bytes.EqualFold(name, []byte("upgrade")) {
-				hasUpgradeWS = hasHeaderTokenFold(val, []byte("websocket"))
-			} else if !hasConnUpgrade && len(name) == 10 && bytes.EqualFold(name, []byte("connection")) {
-				hasConnUpgrade = hasHeaderTokenFold(val, []byte("upgrade"))
-			}
-		}
-
-		if host != "" && hasUpgradeWS && hasConnUpgrade {
+		if len(line) > 5 && bytes.EqualFold(line[:5], []byte("host:")) {
+			host = bytesToString(bytes.TrimSpace(line[5:]))
 			break
 		}
 		rest = rest[nextLineIdx+2:]
 	}
-
-	return method, host, path, hasUpgradeWS && hasConnUpgrade
+	return host, path
 }
 
 func bytesToString(b []byte) string {
-	if len(b) == 0 {
-		return ""
-	}
 	return unsafe.String(unsafe.SliceData(b), len(b))
 }
 
-func pathMatchesPrefix(path, prefix string) bool {
-	if prefix == "/" {
-		return true
-	}
-	if path == prefix {
-		return true
-	}
-	return strings.HasPrefix(path, prefix+"/")
-}
-
-func matchPrefix(routes []RouteEntry, path string) *RouteEntry {
-	cleanPath := path
-	if qIdx := strings.IndexByte(cleanPath, '?'); qIdx != -1 {
-		cleanPath = cleanPath[:qIdx]
-	}
-	if cleanPath == "" {
-		cleanPath = "/"
-	}
-
-	for i := range routes {
-		entry := &routes[i]
-		if entry.PathPrefix != "/" && pathMatchesPrefix(cleanPath, entry.PathPrefix) {
-			return entry
-		}
-	}
-	for i := range routes {
-		entry := &routes[i]
-		if entry.PathPrefix == "/" {
-			return entry
-		}
-	}
-	return nil
-}
-
 func resolveRoute(host, path string) *RouteEntry {
-	normHost := normalizeHost(host)
-	if normHost != "" {
-		if val := router.byHost.Load(); val != nil {
-			hostMap := val.(map[string][]RouteEntry)
-			if matched := matchPrefix(hostMap[normHost], path); matched != nil {
-				return matched
+	val := router.routes.Load()
+	if val == nil {
+		return nil
+	}
+	routes := val.([]RouteEntry)
+	var fallback *RouteEntry
+
+	for i := range routes {
+		entry := &routes[i]
+		if entry.Host == "" {
+			if fallback == nil && strings.HasPrefix(path, entry.PathPrefix) {
+				fallback = entry
+			}
+			continue
+		}
+
+		if entry.Host == host {
+			if entry.PathPrefix == "/" || strings.HasPrefix(path, entry.PathPrefix) {
+				return entry
 			}
 		}
 	}
-
-	if val := router.fallback.Load(); val != nil {
-		fallbackRoutes := val.([]RouteEntry)
-		return matchPrefix(fallbackRoutes, path)
-	}
-
-	return nil
+	return fallback
 }
 
-func logRequest(ip, method, host, path string, route *RouteEntry) {
-	if len(method) > 8 {
-		method = method[:8]
-	}
-	reqDesc := path
-	if host != "" {
-		reqDesc = host + path
-	}
-	matchedTarget := "<NONE>"
-	if route != nil && route.Target != "" {
-		matchedTarget = fmt.Sprintf("%s (%s)", route.Pattern, route.Target)
-	}
-	log.Printf("%-15s | %-8s | %s -> %s", ip, method, reqDesc, matchedTarget)
-}
-
-// --- Epoll + Splice Sabit Worker Altyapısı ---
-
-type pipePair struct {
-	r int
-	w int
-}
-
-type fdWatchState struct {
-	readOn  bool
-	writeOn bool
-}
-
-func (s fdWatchState) events() uint32 {
-	var ev uint32 = unix.EPOLLERR | unix.EPOLLHUP
-	if s.readOn {
-		ev |= unix.EPOLLIN
-	}
-	if s.writeOn {
-		ev |= unix.EPOLLOUT
-	}
-	return ev
-}
-
-type streamDir struct {
-	srcFd        int
-	dstFd        int
-	pipe         pipePair
-	pipeBuffered int64
-	wantWrite    bool
-	eof          bool
-	wrShutdown   bool
-}
-
-func allocPipePair() (pipePair, error) {
-	var p [2]int
-	if err := unix.Pipe2(p[:], unix.O_CLOEXEC|unix.O_NONBLOCK); err != nil {
-		return pipePair{r: -1, w: -1}, err
-	}
-	if _, err := unix.FcntlInt(uintptr(p[1]), unix.F_SETPIPE_SZ, spliceChunkSize); err != nil && !errors.Is(err, unix.EPERM) {
-		_ = unix.Close(p[0])
-		_ = unix.Close(p[1])
-		return pipePair{r: -1, w: -1}, err
-	}
-	return pipePair{r: p[0], w: p[1]}, nil
-}
-
-func closePipePairNow(p pipePair) {
-	if p.r >= 0 {
-		_ = unix.Close(p.r)
-	}
-	if p.w >= 0 {
-		_ = unix.Close(p.w)
-	}
-}
-
-func (d *streamDir) shutdownWriteOnce() {
-	if !d.wrShutdown && d.dstFd >= 0 {
-		d.wrShutdown = true
-		_ = unix.Shutdown(d.dstFd, unix.SHUT_WR)
-	}
-}
-
-type streamBinding struct {
-	pair *proxiedPair
-	dir  uint8 // 1: client->backend, 2: backend->client
-	d    *streamDir
-}
-
-type proxiedPair struct {
-	id         uint64
-	clientIP   string
-	target     string
-	startedAt  time.Time
-	clientFd   int
-	backendFd  int
-	server     *ProxyServer
-	worker     *epollWorker
-	c2b        streamDir
-	b2c        streamDir
-	lastActive atomic.Int64
-	closing    atomic.Bool
-	slotOnce   sync.Once
-}
-
-func (p *proxiedPair) touch() {
-	p.lastActive.Store(time.Now().UnixNano())
-}
-
-func (p *proxiedPair) releaseSlot() {
-	p.slotOnce.Do(func() {
-		if p.server != nil {
-			p.server.releaseConnSlot()
-		}
-	})
+func isHTTPRequestStart(buf []byte) bool {
+	return bytes.HasPrefix(buf, []byte("GET ")) ||
+		bytes.HasPrefix(buf, []byte("POST ")) ||
+		bytes.HasPrefix(buf, []byte("PUT ")) ||
+		bytes.HasPrefix(buf, []byte("DELETE ")) ||
+		bytes.HasPrefix(buf, []byte("HEAD ")) ||
+		bytes.HasPrefix(buf, []byte("OPTIONS ")) ||
+		bytes.HasPrefix(buf, []byte("PATCH "))
 }
 
 type epollWorker struct {
-	id          int
-	epFd        int
-	wakeFd      int
-	idleTimeout time.Duration
-
-	pendingMu sync.Mutex
-	pending   []*proxiedPair
-
-	closeCh chan *proxiedPair
-
-	pairs    map[uint64]*proxiedPair
-	fdMap    map[int]streamBinding
-	fdStates map[int]fdWatchState
-	pipePool []pipePair
-	shutdown atomic.Bool
+	epfd    int
+	wakeR   int
+	wakeW   int
+	mu      sync.Mutex
+	conns   map[int]*relayConn
+	active  atomic.Int64
+	maxLoad int64
 }
 
-func newEpollWorker(id int, idleTimeout time.Duration, queueCap int) (*epollWorker, error) {
-	epFd, err := unix.EpollCreate1(unix.EPOLL_CLOEXEC)
+type relayConn struct {
+	clientFd          int
+	backFd            int
+	activeRoute       *RouteEntry
+	worker            *epollWorker
+	pipeC2B           [2]int
+	pipeB2C           [2]int
+	bufC2B            int64
+	bufB2C            int64
+	wantWriteBack     bool
+	wantWriteClient   bool
+	clientEOF         bool
+	backEOF           bool
+	checkRequestStart bool
+	closed            atomic.Bool
+}
+
+func newEpollWorker(maxLoad int64) (*epollWorker, error) {
+	epfd, err := unix.EpollCreate1(unix.EPOLL_CLOEXEC)
 	if err != nil {
 		return nil, err
 	}
 
-	wakeFd, err := unix.Eventfd(0, unix.EFD_NONBLOCK|unix.EFD_CLOEXEC)
-	if err != nil {
-		_ = unix.Close(epFd)
+	var wakePipe [2]int
+	if err := unix.Pipe2(wakePipe[:], unix.O_CLOEXEC|unix.O_NONBLOCK); err != nil {
+		unix.Close(epfd)
 		return nil, err
 	}
 
-	ev := unix.EpollEvent{
+	if err := unix.EpollCtl(epfd, unix.EPOLL_CTL_ADD, wakePipe[0], &unix.EpollEvent{
 		Events: unix.EPOLLIN,
-		Fd:     int32(wakeFd),
-	}
-	if err := unix.EpollCtl(epFd, unix.EPOLL_CTL_ADD, wakeFd, &ev); err != nil {
-		_ = unix.Close(wakeFd)
-		_ = unix.Close(epFd)
+		Fd:     int32(wakePipe[0]),
+	}); err != nil {
+		unix.Close(wakePipe[0])
+		unix.Close(wakePipe[1])
+		unix.Close(epfd)
 		return nil, err
-	}
-
-	if queueCap < 1024 {
-		queueCap = 1024
 	}
 
 	return &epollWorker{
-		id:          id,
-		epFd:        epFd,
-		wakeFd:      wakeFd,
-		idleTimeout: idleTimeout,
-		closeCh:     make(chan *proxiedPair, queueCap),
-		pairs:       make(map[uint64]*proxiedPair, 512),
-		fdMap:       make(map[int]streamBinding, 1024),
-		fdStates:    make(map[int]fdWatchState, 1024),
-		pipePool:    make([]pipePair, 0, 256),
+		epfd:    epfd,
+		wakeR:   wakePipe[0],
+		wakeW:   wakePipe[1],
+		conns:   make(map[int]*relayConn),
+		maxLoad: maxLoad,
 	}, nil
 }
 
-func (w *epollWorker) wakeup() {
-	var one [8]byte
-	one[0] = 1
-	_, _ = unix.Write(w.wakeFd, one[:])
+func (w *epollWorker) notifyWake() {
+	_, _ = unix.Write(w.wakeW, []byte{1})
 }
 
-func (w *epollWorker) drainWakeup() {
-	var buf [8]byte
-	for {
-		_, err := unix.Read(w.wakeFd, buf[:])
-		if err != nil {
-			break
-		}
-	}
-}
-
-func (w *epollWorker) enqueue(p *proxiedPair) {
-	p.worker = w
-	w.pendingMu.Lock()
-	w.pending = append(w.pending, p)
-	w.pendingMu.Unlock()
-	w.wakeup()
-}
-
-func (w *epollWorker) getPipe() (pipePair, error) {
-	if n := len(w.pipePool); n > 0 {
-		p := w.pipePool[n-1]
-		w.pipePool[n-1] = pipePair{r: -1, w: -1}
-		w.pipePool = w.pipePool[:n-1]
-		return p, nil
-	}
-	return allocPipePair()
-}
-
-func (w *epollWorker) recyclePipe(p pipePair, buffered int64) {
-	if p.r < 0 || p.w < 0 {
+func (w *epollWorker) syncBackEvents(rc *relayConn, wantWrite bool, allowRead bool) {
+	if rc.wantWriteBack == wantWrite && allowRead == !rc.backEOF {
 		return
 	}
-	if buffered == 0 && len(w.pipePool) < maxPipePoolPerWorker {
-		w.pipePool = append(w.pipePool, p)
+	rc.wantWriteBack = wantWrite
+	var events uint32
+	if allowRead {
+		events |= unix.EPOLLIN | unix.EPOLLRDHUP
+	}
+	if wantWrite {
+		events |= unix.EPOLLOUT
+	}
+	_ = unix.EpollCtl(w.epfd, unix.EPOLL_CTL_MOD, rc.backFd, &unix.EpollEvent{
+		Events: events,
+		Fd:     int32(rc.backFd),
+	})
+}
+
+func (w *epollWorker) syncClientEvents(rc *relayConn, wantWrite bool, allowRead bool) {
+	if rc.wantWriteClient == wantWrite && allowRead == !rc.clientEOF {
 		return
 	}
-	closePipePairNow(p)
+	rc.wantWriteClient = wantWrite
+	var events uint32
+	if allowRead {
+		events |= unix.EPOLLIN | unix.EPOLLRDHUP
+	}
+	if wantWrite {
+		events |= unix.EPOLLOUT
+	}
+	_ = unix.EpollCtl(w.epfd, unix.EPOLL_CTL_MOD, rc.clientFd, &unix.EpollEvent{
+		Events: events,
+		Fd:     int32(rc.clientFd),
+	})
 }
 
-func (w *epollWorker) drainPipePool() {
-	for _, p := range w.pipePool {
-		closePipePairNow(p)
-	}
-	w.pipePool = nil
-}
-
-func (w *epollWorker) applyFdWatch(fd int, next fdWatchState) {
-	if fd < 0 {
-		return
-	}
-	prev, exists := w.fdStates[fd]
-	if !exists {
-		if !next.readOn && !next.writeOn {
-			return
-		}
-		ev := unix.EpollEvent{
-			Events: next.events(),
-			Fd:     int32(fd),
-		}
-		if err := unix.EpollCtl(w.epFd, unix.EPOLL_CTL_ADD, fd, &ev); err == nil {
-			w.fdStates[fd] = next
-		}
-		return
+func (w *epollWorker) rerouteIfNeeded(rc *relayConn) bool {
+	if rc.clientEOF || !rc.checkRequestStart {
+		return true
 	}
 
-	if prev == next {
-		return
-	}
+	probe := bufferPool.Get().([]byte)
+	defer bufferPool.Put(probe)
 
-	if !next.readOn && !next.writeOn {
-		_ = unix.EpollCtl(w.epFd, unix.EPOLL_CTL_DEL, fd, nil)
-		delete(w.fdStates, fd)
-		return
-	}
-
-	ev := unix.EpollEvent{
-		Events: next.events(),
-		Fd:     int32(fd),
-	}
-	if err := unix.EpollCtl(w.epFd, unix.EPOLL_CTL_MOD, fd, &ev); err == nil {
-		w.fdStates[fd] = next
-	}
-}
-
-func (w *epollWorker) setReadWatch(fd int, enabled bool) {
-	st := w.fdStates[fd]
-	st.readOn = enabled
-	w.applyFdWatch(fd, st)
-}
-
-func (w *epollWorker) setWriteWatch(fd int, enabled bool) {
-	st := w.fdStates[fd]
-	st.writeOn = enabled
-	w.applyFdWatch(fd, st)
-}
-
-func (w *epollWorker) finalizeClosePair(p *proxiedPair) {
-	if p.closing.Swap(true) {
-		p.releaseSlot()
-		return
-	}
-	p.releaseSlot()
-
-	delete(w.pairs, p.id)
-
-	if p.clientFd >= 0 {
-		_ = unix.EpollCtl(w.epFd, unix.EPOLL_CTL_DEL, p.clientFd, nil)
-		delete(w.fdMap, p.clientFd)
-		delete(w.fdStates, p.clientFd)
-		_ = unix.Shutdown(p.clientFd, unix.SHUT_RDWR)
-		_ = unix.Close(p.clientFd)
-		p.clientFd = -1
-	}
-
-	if p.backendFd >= 0 {
-		_ = unix.EpollCtl(w.epFd, unix.EPOLL_CTL_DEL, p.backendFd, nil)
-		delete(w.fdMap, p.backendFd)
-		delete(w.fdStates, p.backendFd)
-		_ = unix.Shutdown(p.backendFd, unix.SHUT_RDWR)
-		_ = unix.Close(p.backendFd)
-		p.backendFd = -1
-	}
-
-	w.recyclePipe(p.c2b.pipe, p.c2b.pipeBuffered)
-	p.c2b.pipe = pipePair{r: -1, w: -1}
-	p.c2b.pipeBuffered = 0
-
-	w.recyclePipe(p.b2c.pipe, p.b2c.pipeBuffered)
-	p.b2c.pipe = pipePair{r: -1, w: -1}
-	p.b2c.pipeBuffered = 0
-}
-
-func (w *epollWorker) drainCloseQueue() {
-	for {
-		select {
-		case p := <-w.closeCh:
-			w.finalizeClosePair(p)
-		default:
-			return
-		}
-	}
-}
-
-func (w *epollWorker) attachPending() {
-	w.pendingMu.Lock()
-	if len(w.pending) == 0 {
-		w.pendingMu.Unlock()
-		return
-	}
-	batch := w.pending
-	w.pending = nil
-	w.pendingMu.Unlock()
-
-	for _, p := range batch {
-		if w.shutdown.Load() || p.closing.Load() {
-			w.finalizeClosePair(p)
-			continue
-		}
-
-		_ = unix.SetNonblock(p.clientFd, true)
-		_ = unix.SetNonblock(p.backendFd, true)
-
-		c2bPipe, err := w.getPipe()
-		if err != nil {
-			w.finalizeClosePair(p)
-			continue
-		}
-		b2cPipe, err := w.getPipe()
-		if err != nil {
-			w.recyclePipe(c2bPipe, 0)
-			w.finalizeClosePair(p)
-			continue
-		}
-
-		p.c2b.pipe = c2bPipe
-		p.b2c.pipe = b2cPipe
-
-		w.pairs[p.id] = p
-		w.fdMap[p.clientFd] = streamBinding{pair: p, dir: 1, d: &p.c2b}
-		w.fdMap[p.backendFd] = streamBinding{pair: p, dir: 2, d: &p.b2c}
-
-		w.setReadWatch(p.clientFd, true)
-		w.setReadWatch(p.backendFd, true)
-
-		w.stepDirection(p, 1, &p.c2b)
-		if !p.closing.Load() {
-			w.stepDirection(p, 2, &p.b2c)
-		}
-	}
-}
-
-func (w *epollWorker) flushPipeToDst(p *proxiedPair, d *streamDir) bool {
-	for d.pipeBuffered > 0 {
-		n, err := unix.Splice(d.pipe.r, nil, d.dstFd, nil, int(d.pipeBuffered), unix.SPLICE_F_NONBLOCK)
+	n, _, err := unix.Recvfrom(rc.clientFd, probe, unix.MSG_PEEK)
+	if err != nil {
 		if err == unix.EAGAIN || err == unix.EWOULDBLOCK {
-			d.wantWrite = true
-			w.setWriteWatch(d.dstFd, true)
-			return false
+			return true
 		}
-		if err != nil {
-			w.finalizeClosePair(p)
-			return false
-		}
-		if n == 0 {
-			d.wantWrite = true
-			w.setWriteWatch(d.dstFd, true)
-			return false
-		}
-		d.pipeBuffered -= int64(n)
-		p.touch()
+		return false
+	}
+	if n == 0 {
+		return true
 	}
 
-	if d.wantWrite {
-		d.wantWrite = false
-		w.setWriteWatch(d.dstFd, false)
+	if !isHTTPRequestStart(probe[:n]) {
+		return true
 	}
 
-	if !d.eof && d.pipeBuffered < spliceChunkSize {
-		w.setReadWatch(d.srcFd, true)
+	rc.checkRequestStart = false
+
+	host, path := parseRequestTarget(probe[:n])
+	if path == "" {
+		return true
 	}
 
-	if d.eof && d.pipeBuffered == 0 {
-		d.shutdownWriteOnce()
+	nextRoute := resolveRoute(host, path)
+	if nextRoute == nil || nextRoute.NetAddr == "" {
+		log.Printf("[!] Keep-alive rota bulunamadı: clientFd=%d host=%q path=%q", rc.clientFd, host, path)
+		return false
 	}
+
+	if rc.activeRoute != nil && rc.activeRoute.Target == nextRoute.Target {
+		return true
+	}
+
+	var newBackFd int
+	var dialErr error
+	switch nextRoute.NetType {
+	case "tcp":
+		newBackFd, dialErr = dialTCPv4(nextRoute.NetAddr)
+	case "unix":
+		newBackFd, dialErr = dialUnixSocket(nextRoute.NetAddr)
+	default:
+		return false
+	}
+	if dialErr != nil {
+		log.Printf("[!] Keep-alive backend geçiş hatası (%s): %v", nextRoute.Target, dialErr)
+		return false
+	}
+
+	if err := waitFDWritable(newBackFd, 2*time.Second); err != nil {
+		_ = unix.Close(newBackFd)
+		log.Printf("[!] Keep-alive backend bağlantı bekleme hatası (%s): %v", nextRoute.Target, err)
+		return false
+	}
+
+	_ = unix.EpollCtl(w.epfd, unix.EPOLL_CTL_DEL, rc.backFd, nil)
+	w.mu.Lock()
+	delete(w.conns, rc.backFd)
+	w.mu.Unlock()
+	_ = unix.Close(rc.backFd)
+
+	rc.backFd = newBackFd
+	rc.activeRoute = nextRoute
+	rc.bufC2B = 0
+	rc.bufB2C = 0
+	rc.wantWriteBack = false
+	rc.backEOF = false
+
+	evBack := &unix.EpollEvent{
+		Events: unix.EPOLLIN | unix.EPOLLRDHUP,
+		Fd:     int32(rc.backFd),
+	}
+	if err := unix.EpollCtl(w.epfd, unix.EPOLL_CTL_ADD, rc.backFd, evBack); err != nil {
+		return false
+	}
+
+	w.mu.Lock()
+	w.conns[rc.backFd] = rc
+	w.mu.Unlock()
+
+	log.Printf("[REROUTE] clientFd=%d -> backFd=%d | host=%q path=%q | pattern=%q -> %s",
+		rc.clientFd, rc.backFd, host, path, nextRoute.Pattern, nextRoute.Target)
 	return true
 }
 
-func (w *epollWorker) stepDirection(p *proxiedPair, dir uint8, d *streamDir) {
-	_ = dir
-	if w.shutdown.Load() || p.closing.Load() {
-		w.finalizeClosePair(p)
-		return
+func (w *epollWorker) register(rc *relayConn) error {
+	if w.active.Load() >= w.maxLoad {
+		return errors.New("worker capacity full")
 	}
 
-	if !w.flushPipeToDst(p, d) {
-		return
+	if err := unix.Pipe2(rc.pipeC2B[:], unix.O_CLOEXEC|unix.O_NONBLOCK); err != nil {
+		return err
+	}
+	if err := unix.Pipe2(rc.pipeB2C[:], unix.O_CLOEXEC|unix.O_NONBLOCK); err != nil {
+		unix.Close(rc.pipeC2B[0])
+		unix.Close(rc.pipeC2B[1])
+		return err
 	}
 
-	if d.eof {
-		w.setReadWatch(d.srcFd, false)
-		return
+	evClient := &unix.EpollEvent{
+		Events: unix.EPOLLIN | unix.EPOLLRDHUP,
+		Fd:     int32(rc.clientFd),
+	}
+	evBack := &unix.EpollEvent{
+		Events: unix.EPOLLIN | unix.EPOLLRDHUP,
+		Fd:     int32(rc.backFd),
 	}
 
-	steps := 0
-	for d.pipeBuffered < spliceChunkSize && steps < maxSpliceStepsPerTurn {
-		steps++
-		n, err := unix.Splice(d.srcFd, nil, d.pipe.w, nil, spliceChunkSize-int(d.pipeBuffered), unix.SPLICE_F_NONBLOCK)
-		if err == unix.EAGAIN || err == unix.EWOULDBLOCK {
-			return
-		}
-		if err != nil {
-			w.finalizeClosePair(p)
-			return
-		}
-		if n == 0 {
-			d.eof = true
-			w.setReadWatch(d.srcFd, false)
-			if d.pipeBuffered == 0 {
-				d.shutdownWriteOnce()
-			}
-			return
-		}
-		d.pipeBuffered += int64(n)
-		p.touch()
-
-		if !w.flushPipeToDst(p, d) {
-			return
-		}
+	if err := unix.EpollCtl(w.epfd, unix.EPOLL_CTL_ADD, rc.clientFd, evClient); err != nil {
+		rc.close()
+		return err
+	}
+	if err := unix.EpollCtl(w.epfd, unix.EPOLL_CTL_ADD, rc.backFd, evBack); err != nil {
+		rc.close()
+		return err
 	}
 
-	if d.pipeBuffered >= spliceChunkSize {
-		w.setReadWatch(d.srcFd, false)
-	}
+	w.mu.Lock()
+	w.conns[rc.clientFd] = rc
+	w.conns[rc.backFd] = rc
+	w.active.Add(1)
+	w.mu.Unlock()
+
+	w.notifyWake()
+	return nil
 }
 
-func (w *epollWorker) sweepIdle() {
-	if w.idleTimeout <= 0 {
-		return
-	}
-	cutoff := time.Now().Add(-w.idleTimeout).UnixNano()
-
-	var stale []*proxiedPair
-	for _, p := range w.pairs {
-		if p.lastActive.Load() < cutoff {
-			stale = append(stale, p)
-		}
-	}
-
-	for _, p := range stale {
-		w.finalizeClosePair(p)
-	}
-}
-
-func (w *epollWorker) closeAllActive() {
-	active := make([]*proxiedPair, 0, len(w.pairs))
-	for _, p := range w.pairs {
-		active = append(active, p)
-	}
-	for _, p := range active {
-		w.finalizeClosePair(p)
-	}
-	w.drainCloseQueue()
-	w.drainPipePool()
-}
-
-func (w *epollWorker) run(wg *sync.WaitGroup) {
+func (w *epollWorker) loop(wg *sync.WaitGroup, stopCh <-chan struct{}) {
 	defer wg.Done()
-	defer func() {
-		_ = unix.Close(w.wakeFd)
-		_ = unix.Close(w.epFd)
-	}()
-
-	events := make([]unix.EpollEvent, epollBatchSize)
-	lastSweep := time.Now()
+	events := make([]unix.EpollEvent, maxEpEvents)
+	drainBuf := make([]byte, 64)
 
 	for {
-		w.drainCloseQueue()
-
-		if w.shutdown.Load() {
-			w.closeAllActive()
+		select {
+		case <-stopCh:
+			w.closeAll()
 			return
+		default:
 		}
 
-		n, err := unix.EpollWait(w.epFd, events, 250)
+		n, err := unix.EpollWait(w.epfd, events, -1)
 		if err != nil {
-			if errors.Is(err, syscall.EINTR) {
+			if err == unix.EINTR {
 				continue
 			}
-			log.Printf("worker %d epoll_wait hatası: %v", w.id, err)
-			w.closeAllActive()
 			return
 		}
 
 		for i := 0; i < n; i++ {
-			ev := events[i]
-			fd := int(ev.Fd)
-			if fd == w.wakeFd {
-				w.drainWakeup()
-				w.attachPending()
-				w.drainCloseQueue()
+			fd := int(events[i].Fd)
+			if fd == w.wakeR {
+				for {
+					_, rErr := unix.Read(w.wakeR, drainBuf)
+					if rErr != nil {
+						break
+					}
+				}
 				continue
 			}
 
-			bind, ok := w.fdMap[fd]
-			if !ok || bind.pair == nil || bind.d == nil || bind.pair.closing.Load() {
+			w.mu.Lock()
+			rc := w.conns[fd]
+			w.mu.Unlock()
+			if rc == nil || rc.closed.Load() {
 				continue
 			}
 
-			if ev.Events&unix.EPOLLERR != 0 {
-				w.finalizeClosePair(bind.pair)
+			ev := events[i].Events
+			if ev&unix.EPOLLERR != 0 {
+				w.remove(rc)
 				continue
 			}
 
-			if ev.Events&unix.EPOLLHUP != 0 && ev.Events&unix.EPOLLIN == 0 && ev.Events&unix.EPOLLOUT == 0 {
-				w.finalizeClosePair(bind.pair)
-				continue
+			if fd == rc.clientFd {
+				if ev&unix.EPOLLOUT != 0 && rc.bufB2C > 0 {
+					if !w.flush(rc.clientFd, &rc.pipeB2C, &rc.bufB2C) {
+						w.remove(rc)
+						continue
+					}
+					w.syncClientEvents(rc, rc.bufB2C > 0, !rc.clientEOF)
+					if rc.bufB2C == 0 && !rc.backEOF {
+						eof, ok := w.pump(rc.backFd, rc.clientFd, &rc.pipeB2C, &rc.bufB2C)
+						if !ok {
+							w.remove(rc)
+							continue
+						}
+						if eof {
+							rc.backEOF = true
+							_ = unix.Shutdown(rc.clientFd, unix.SHUT_WR)
+						}
+						w.syncClientEvents(rc, rc.bufB2C > 0, !rc.clientEOF)
+					}
+				}
+				if ev&(unix.EPOLLIN|unix.EPOLLRDHUP) != 0 && !rc.clientEOF && rc.bufC2B == 0 {
+					if !w.rerouteIfNeeded(rc) {
+						w.remove(rc)
+						continue
+					}
+					eof, ok := w.pump(rc.clientFd, rc.backFd, &rc.pipeC2B, &rc.bufC2B)
+					if !ok {
+						w.remove(rc)
+						continue
+					}
+					if eof {
+						rc.clientEOF = true
+						_ = unix.Shutdown(rc.backFd, unix.SHUT_WR)
+					} else {
+						rc.checkRequestStart = true
+					}
+					w.syncBackEvents(rc, rc.bufC2B > 0, !rc.backEOF)
+				}
+				if ev&unix.EPOLLHUP != 0 && !rc.clientEOF {
+					rc.clientEOF = true
+					_ = unix.Shutdown(rc.backFd, unix.SHUT_WR)
+					w.syncClientEvents(rc, rc.bufB2C > 0, false)
+				}
+			} else if fd == rc.backFd {
+				if ev&unix.EPOLLOUT != 0 && rc.bufC2B > 0 {
+					if !w.flush(rc.backFd, &rc.pipeC2B, &rc.bufC2B) {
+						w.remove(rc)
+						continue
+					}
+					w.syncBackEvents(rc, rc.bufC2B > 0, !rc.backEOF)
+					if rc.bufC2B == 0 && !rc.clientEOF {
+						eof, ok := w.pump(rc.clientFd, rc.backFd, &rc.pipeC2B, &rc.bufC2B)
+						if !ok {
+							w.remove(rc)
+							continue
+						}
+						if eof {
+							rc.clientEOF = true
+							_ = unix.Shutdown(rc.backFd, unix.SHUT_WR)
+						}
+						w.syncBackEvents(rc, rc.bufC2B > 0, !rc.backEOF)
+					}
+				}
+				if ev&(unix.EPOLLIN|unix.EPOLLRDHUP) != 0 && !rc.backEOF && rc.bufB2C == 0 {
+					eof, ok := w.pump(rc.backFd, rc.clientFd, &rc.pipeB2C, &rc.bufB2C)
+					if !ok {
+						w.remove(rc)
+						continue
+					}
+					if eof {
+						rc.backEOF = true
+						_ = unix.Shutdown(rc.clientFd, unix.SHUT_WR)
+					}
+					w.syncClientEvents(rc, rc.bufB2C > 0, !rc.clientEOF)
+				}
+				if ev&unix.EPOLLHUP != 0 && !rc.backEOF {
+					rc.backEOF = true
+					_ = unix.Shutdown(rc.clientFd, unix.SHUT_WR)
+					w.syncBackEvents(rc, rc.bufC2B > 0, false)
+				}
 			}
 
-			if ev.Events&unix.EPOLLOUT != 0 {
-				if fd == bind.pair.c2b.dstFd {
-					w.stepDirection(bind.pair, 1, &bind.pair.c2b)
-				}
-				if !bind.pair.closing.Load() && fd == bind.pair.b2c.dstFd {
-					w.stepDirection(bind.pair, 2, &bind.pair.b2c)
-				}
+			if rc.clientEOF && rc.backEOF && rc.bufC2B == 0 && rc.bufB2C == 0 {
+				w.remove(rc)
 			}
-
-			if !bind.pair.closing.Load() && (ev.Events&unix.EPOLLIN != 0 || ev.Events&unix.EPOLLHUP != 0) {
-				if fd == bind.pair.c2b.srcFd {
-					w.stepDirection(bind.pair, 1, &bind.pair.c2b)
-				}
-				if !bind.pair.closing.Load() && fd == bind.pair.b2c.srcFd {
-					w.stepDirection(bind.pair, 2, &bind.pair.b2c)
-				}
-			}
-		}
-
-		if time.Since(lastSweep) >= sweepInterval {
-			lastSweep = time.Now()
-			w.sweepIdle()
 		}
 	}
 }
 
-func (w *epollWorker) stop() {
-	w.shutdown.Store(true)
-	w.wakeup()
+func (w *epollWorker) pump(srcFd, dstFd int, pipeFd *[2]int, buffered *int64) (eof bool, ok bool) {
+	if *buffered == 0 {
+		n, err := unix.Splice(srcFd, nil, pipeFd[1], nil, spliceChunk, unix.SPLICE_F_NONBLOCK)
+		if err != nil {
+			if err == unix.EAGAIN || err == unix.EWOULDBLOCK {
+				return false, true
+			}
+			if err == unix.EPIPE || err == unix.ECONNRESET {
+				return true, true
+			}
+			return false, false
+		}
+		if n == 0 {
+			return true, true
+		}
+		*buffered = n
+	}
+	return false, w.flush(dstFd, pipeFd, buffered)
 }
 
-// --- ProxyServer ---
+func (w *epollWorker) flush(dstFd int, pipeFd *[2]int, buffered *int64) bool {
+	for *buffered > 0 {
+		n, err := unix.Splice(pipeFd[0], nil, dstFd, nil, int(*buffered), unix.SPLICE_F_NONBLOCK)
+		if err != nil {
+			if err == unix.EAGAIN || err == unix.EWOULDBLOCK {
+				return true
+			}
+			return false
+		}
+		if n == 0 {
+			return false
+		}
+		*buffered -= n
+	}
+	return true
+}
 
-type handshakeJob struct {
-	conn net.Conn
-	ip   string
+func (w *epollWorker) remove(rc *relayConn) {
+	if !rc.closed.CompareAndSwap(false, true) {
+		return
+	}
+	_ = unix.EpollCtl(w.epfd, unix.EPOLL_CTL_DEL, rc.clientFd, nil)
+	_ = unix.EpollCtl(w.epfd, unix.EPOLL_CTL_DEL, rc.backFd, nil)
+
+	w.mu.Lock()
+	delete(w.conns, rc.clientFd)
+	delete(w.conns, rc.backFd)
+	w.active.Add(-1)
+	w.mu.Unlock()
+
+	rc.close()
+}
+
+func (w *epollWorker) closeAll() {
+	w.mu.Lock()
+	list := make([]*relayConn, 0, len(w.conns)/2)
+	seen := make(map[*relayConn]struct{})
+	for _, rc := range w.conns {
+		if _, ok := seen[rc]; !ok {
+			seen[rc] = struct{}{}
+			list = append(list, rc)
+		}
+	}
+	w.mu.Unlock()
+
+	for _, rc := range list {
+		w.remove(rc)
+	}
+	_ = unix.Close(w.wakeR)
+	_ = unix.Close(w.wakeW)
+	_ = unix.Close(w.epfd)
+}
+
+func (rc *relayConn) close() {
+	_ = unix.Close(rc.clientFd)
+	_ = unix.Close(rc.backFd)
+	if rc.pipeC2B[0] > 0 {
+		_ = unix.Close(rc.pipeC2B[0])
+	}
+	if rc.pipeC2B[1] > 0 {
+		_ = unix.Close(rc.pipeC2B[1])
+	}
+	if rc.pipeB2C[0] > 0 {
+		_ = unix.Close(rc.pipeB2C[0])
+	}
+	if rc.pipeB2C[1] > 0 {
+		_ = unix.Close(rc.pipeB2C[1])
+	}
 }
 
 type ProxyServer struct {
-	listener     net.Listener
-	limiter      chan struct{}
-	handshakeCh  chan handshakeJob
-	numHSWorkers int
-	workers      []*epollWorker
-	workerRR     atomic.Uint64
-	pairSeq      atomic.Uint64
-	wg           sync.WaitGroup
-	shutdown     atomic.Bool
+	listenFd int
+	workers  [workerCount]*epollWorker
+	wg       sync.WaitGroup
+	stopCh   chan struct{}
+	shutdown atomic.Bool
 }
 
-func NewProxyServer(
-	listenAddr string,
-	maxConns int,
-	numWorkers int,
-	numHSWorkers int,
-	hsQueueSize int,
-	idleTimeout time.Duration,
-) (*ProxyServer, error) {
+func NewProxyServer(listenAddr string, maxConns int) (*ProxyServer, error) {
 	if !strings.HasPrefix(listenAddr, ":") {
 		listenAddr = ":" + listenAddr
 	}
-
-	lc := net.ListenConfig{
-		Control: func(network, address string, c syscall.RawConn) error {
-			var sockErr error
-			_ = c.Control(func(fd uintptr) {
-				sockErr = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_REUSEADDR, 1)
-			})
-			return sockErr
-		},
+	portNum, err := strconv.Atoi(strings.TrimPrefix(listenAddr, ":"))
+	if err != nil || portNum <= 0 || portNum > 65535 {
+		return nil, fmt.Errorf("geçersiz port: %s", listenAddr)
 	}
 
-	listener, err := lc.Listen(nil, "tcp", listenAddr)
+	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_STREAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, unix.IPPROTO_TCP)
 	if err != nil {
 		return nil, err
 	}
 
-	if numWorkers <= 0 {
-		numWorkers = runtime.NumCPU()
-		if numWorkers < 1 {
-			numWorkers = 1
-		}
+	_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEADDR, 1)
+	_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEPORT, 1)
+
+	sa := &unix.SockaddrInet4{Port: portNum}
+	if err := unix.Bind(fd, sa); err != nil {
+		unix.Close(fd)
+		return nil, err
+	}
+	if err := unix.Listen(fd, 4096); err != nil {
+		unix.Close(fd)
+		return nil, err
 	}
 
-	if numHSWorkers <= 0 {
-		numHSWorkers = defaultHandshakeWkr
-	}
-	if hsQueueSize <= 0 {
-		hsQueueSize = defaultHandshakeQueue
+	perWorker := int64(maxConns / workerCount)
+	if perWorker < 1 {
+		perWorker = 1
 	}
 
-	queueCap := maxConns
-	if queueCap < 1024 {
-		queueCap = 1024
+	srv := &ProxyServer{
+		listenFd: fd,
+		stopCh:   make(chan struct{}),
 	}
 
-	workers := make([]*epollWorker, 0, numWorkers)
-	for i := 0; i < numWorkers; i++ {
-		w, err := newEpollWorker(i, idleTimeout, queueCap)
-		if err != nil {
-			for _, prev := range workers {
-				prev.stop()
+	for i := 0; i < workerCount; i++ {
+		w, wErr := newEpollWorker(perWorker)
+		if wErr != nil {
+			for j := 0; j < i; j++ {
+				srv.workers[j].closeAll()
 			}
-			_ = listener.Close()
-			return nil, fmt.Errorf("epoll worker %d oluşturulamadı: %w", i, err)
+			unix.Close(fd)
+			return nil, wErr
 		}
-		workers = append(workers, w)
+		srv.workers[i] = w
 	}
 
-	return &ProxyServer{
-		listener:     listener,
-		limiter:      make(chan struct{}, maxConns),
-		handshakeCh:  make(chan handshakeJob, hsQueueSize),
-		numHSWorkers: numHSWorkers,
-		workers:      workers,
-	}, nil
+	return srv, nil
 }
 
-func extractClientIP(conn net.Conn) string {
-	if conn == nil || conn.RemoteAddr() == nil {
-		return ""
-	}
-	host, _, err := net.SplitHostPort(conn.RemoteAddr().String())
-	if err != nil {
-		return conn.RemoteAddr().String()
-	}
-	return host
-}
-
-func (s *ProxyServer) acquireConnSlot() bool {
-	select {
-	case s.limiter <- struct{}{}:
-		return true
-	default:
-		return false
-	}
-}
-
-func (s *ProxyServer) releaseConnSlot() {
-	select {
-	case <-s.limiter:
-	default:
-	}
-}
-
-func (s *ProxyServer) handshakeWorkerLoop() {
-	defer s.wg.Done()
-	for job := range s.handshakeCh {
-		if s.shutdown.Load() {
-			_ = job.conn.Close()
-			s.releaseConnSlot()
-			continue
+func (s *ProxyServer) pickWorker() *epollWorker {
+	best := s.workers[0]
+	bestLoad := best.active.Load()
+	for i := 1; i < workerCount; i++ {
+		load := s.workers[i].active.Load()
+		if load < bestLoad {
+			best = s.workers[i]
+			bestLoad = load
 		}
-		s.handleHandshakeAndRoute(job.conn, job.ip)
 	}
+	return best
 }
 
 func (s *ProxyServer) Start() {
-	for _, w := range s.workers {
+	log.Printf("🚀 Epoll Proxy Başlatıldı | Worker: %d | Max Bağlantı: %d", workerCount, int(s.workers[0].maxLoad)*workerCount)
+
+	for i := 0; i < workerCount; i++ {
 		s.wg.Add(1)
-		go w.run(&s.wg)
+		go s.workers[i].loop(&s.wg, s.stopCh)
 	}
 
-	for i := 0; i < s.numHSWorkers; i++ {
-		s.wg.Add(1)
-		go s.handshakeWorkerLoop()
+	epfd, err := unix.EpollCreate1(unix.EPOLL_CLOEXEC)
+	if err != nil {
+		log.Printf("Accept epoll hatası: %v", err)
+		return
+	}
+	defer unix.Close(epfd)
+
+	if err := unix.EpollCtl(epfd, unix.EPOLL_CTL_ADD, s.listenFd, &unix.EpollEvent{
+		Events: unix.EPOLLIN,
+		Fd:     int32(s.listenFd),
+	}); err != nil {
+		log.Printf("Listen fd epoll ekleme hatası: %v", err)
+		return
 	}
 
-	log.Printf("🚀 Epoll+Splice Proxy Başlatıldı | Adres: %s | EpollWorkers: %d | HSWorkers: %d | Max Bağlantı: %d",
-		s.listener.Addr().String(), len(s.workers), s.numHSWorkers, cap(s.limiter))
-
+	events := make([]unix.EpollEvent, 64)
 	for {
-		clientConn, err := s.listener.Accept()
+		if s.shutdown.Load() {
+			return
+		}
+		n, err := unix.EpollWait(epfd, events, 25)
 		if err != nil {
-			if s.shutdown.Load() {
-				return
+			if err == unix.EINTR {
+				continue
 			}
-			var ne net.Error
-			if errors.As(err, &ne) && ne.Timeout() {
-				time.Sleep(10 * time.Millisecond)
-			} else if errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) {
-				time.Sleep(25 * time.Millisecond)
+			return
+		}
+
+		for i := 0; i < n; i++ {
+			if int(events[i].Fd) != s.listenFd {
+				continue
 			}
-			log.Printf("Bağlantı kabul hatası: %v", err)
-			continue
-		}
-
-		if tcpConn, ok := clientConn.(*net.TCPConn); ok {
-			_ = tcpConn.SetNoDelay(true)
-			_ = tcpConn.SetKeepAlive(true)
-			_ = tcpConn.SetKeepAlivePeriod(30 * time.Second)
-		}
-
-		ip := extractClientIP(clientConn)
-		if !s.acquireConnSlot() {
-			_ = clientConn.Close()
-			continue
-		}
-
-		select {
-		case s.handshakeCh <- handshakeJob{conn: clientConn, ip: ip}:
-		default:
-			_ = clientConn.Close()
-			s.releaseConnSlot()
+			for {
+				clientFd, _, aErr := unix.Accept4(s.listenFd, unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC)
+				if aErr != nil {
+					if aErr == unix.EAGAIN || aErr == unix.EWOULDBLOCK {
+						break
+					}
+					break
+				}
+				_ = unix.SetsockoptInt(clientFd, unix.IPPROTO_TCP, unix.TCP_NODELAY, 1)
+				go s.bootstrapConnection(clientFd)
+			}
 		}
 	}
 }
 
-func (s *ProxyServer) Stop() {
-	s.shutdown.Store(true)
-	_ = s.listener.Close()
-	close(s.handshakeCh)
-	for _, w := range s.workers {
-		w.stop()
+func waitFDOnEpoll(epfd, fd int, events uint32, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	evBuf := make([]unix.EpollEvent, 1)
+
+	for {
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return errors.New("epoll bekleme zaman aşımı")
+		}
+		msec := int(rem.Milliseconds())
+		if msec < 1 {
+			msec = 1
+		}
+
+		n, wErr := unix.EpollWait(epfd, evBuf, msec)
+		if wErr != nil {
+			if wErr == unix.EINTR {
+				continue
+			}
+			return wErr
+		}
+		if n > 0 && int(evBuf[0].Fd) == fd {
+			if evBuf[0].Events&unix.EPOLLERR != 0 {
+				soErr, gErr := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_ERROR)
+				if gErr == nil && soErr != 0 {
+					return syscall.Errno(soErr)
+				}
+				return errors.New("soket epoll hatası")
+			}
+			return nil
+		}
 	}
-	log.Println("🛑 Sunucu durduruluyor, worker'ların kapanması bekleniyor...")
+}
+
+func waitFDWritable(fd int, timeout time.Duration) error {
+	epfd, err := unix.EpollCreate1(unix.EPOLL_CLOEXEC)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(epfd)
+
+	if err := unix.EpollCtl(epfd, unix.EPOLL_CTL_ADD, fd, &unix.EpollEvent{
+		Events: unix.EPOLLOUT | unix.EPOLLERR | unix.EPOLLHUP,
+		Fd:     int32(fd),
+	}); err != nil {
+		return err
+	}
+
+	if err := waitFDOnEpoll(epfd, fd, unix.EPOLLOUT, timeout); err != nil {
+		return err
+	}
+	soErr, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_ERROR)
+	if err != nil {
+		return err
+	}
+	if soErr != 0 {
+		return syscall.Errno(soErr)
+	}
+	return nil
+}
+
+func writeAllOnEpoll(epfd, fd int, data []byte, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	written := 0
+	for written < len(data) {
+		nw, wErr := unix.Write(fd, data[written:])
+		if nw > 0 {
+			written += nw
+			continue
+		}
+		if wErr == unix.EAGAIN || wErr == unix.EWOULDBLOCK || wErr == unix.ENOTCONN {
+			rem := time.Until(deadline)
+			if rem <= 0 {
+				return errors.New("yazma zaman aşımı")
+			}
+			if err := unix.EpollCtl(epfd, unix.EPOLL_CTL_MOD, fd, &unix.EpollEvent{
+				Events: unix.EPOLLOUT | unix.EPOLLERR | unix.EPOLLHUP,
+				Fd:     int32(fd),
+			}); err != nil {
+				return err
+			}
+			if err := waitFDOnEpoll(epfd, fd, unix.EPOLLOUT, rem); err != nil {
+				return err
+			}
+			soErr, gErr := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_ERROR)
+			if gErr == nil && soErr != 0 {
+				return syscall.Errno(soErr)
+			}
+			continue
+		}
+		return wErr
+	}
+	return nil
+}
+
+func (s *ProxyServer) bootstrapConnection(clientFd int) {
+	buf := bufferPool.Get().([]byte)
+	defer bufferPool.Put(buf)
+
+	bootEpfd, epErr := unix.EpollCreate1(unix.EPOLL_CLOEXEC)
+	if epErr != nil {
+		_ = unix.Close(clientFd)
+		return
+	}
+	defer unix.Close(bootEpfd)
+
+	if err := unix.EpollCtl(bootEpfd, unix.EPOLL_CTL_ADD, clientFd, &unix.EpollEvent{
+		Events: unix.EPOLLIN | unix.EPOLLRDHUP | unix.EPOLLERR | unix.EPOLLHUP,
+		Fd:     int32(clientFd),
+	}); err != nil {
+		_ = unix.Close(clientFd)
+		return
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	var total int
+	headerEnd := -1
+
+	for total < len(buf) {
+		n, err := unix.Read(clientFd, buf[total:])
+		if n > 0 {
+			total += n
+			if idx := bytes.Index(buf[:total], []byte("\r\n\r\n")); idx != -1 {
+				headerEnd = idx + 4
+				break
+			}
+			continue
+		}
+		if n == 0 {
+			_ = unix.Close(clientFd)
+			return
+		}
+		if err == unix.EAGAIN || err == unix.EWOULDBLOCK {
+			rem := time.Until(deadline)
+			if rem <= 0 {
+				_ = unix.Close(clientFd)
+				return
+			}
+			if wErr := waitFDOnEpoll(bootEpfd, clientFd, unix.EPOLLIN|unix.EPOLLRDHUP, rem); wErr != nil {
+				_ = unix.Close(clientFd)
+				return
+			}
+			continue
+		}
+		_ = unix.Close(clientFd)
+		return
+	}
+
+	_ = unix.EpollCtl(bootEpfd, unix.EPOLL_CTL_DEL, clientFd, nil)
+
+	if headerEnd == -1 {
+		headerEnd = total
+	}
+
+	host, path := parseRequestTarget(buf[:headerEnd])
+	route := resolveRoute(host, path)
+	if route == nil || route.NetAddr == "" {
+		log.Printf("[!] Rota bulunamadı: fd=%d host=%q path=%q", clientFd, host, path)
+		_ = unix.Close(clientFd)
+		return
+	}
+
+	var backFd int
+	var err error
+	switch route.NetType {
+	case "tcp":
+		backFd, err = dialTCPv4(route.NetAddr)
+	case "unix":
+		backFd, err = dialUnixSocket(route.NetAddr)
+	default:
+		log.Printf("[!] Desteklenmeyen NetType: %q (target=%q)", route.NetType, route.Target)
+		_ = unix.Close(clientFd)
+		return
+	}
+
+	if err != nil {
+		log.Printf("[!] Backend bağlantı hatası (%s://%s): %v", route.NetType, route.NetAddr, err)
+		_ = unix.Close(clientFd)
+		return
+	}
+
+	if err := unix.EpollCtl(bootEpfd, unix.EPOLL_CTL_ADD, backFd, &unix.EpollEvent{
+		Events: unix.EPOLLOUT | unix.EPOLLERR | unix.EPOLLHUP,
+		Fd:     int32(backFd),
+	}); err != nil {
+		_ = unix.Close(clientFd)
+		_ = unix.Close(backFd)
+		return
+	}
+
+	rem := time.Until(deadline)
+	if rem <= 0 {
+		_ = unix.Close(clientFd)
+		_ = unix.Close(backFd)
+		return
+	}
+	if err := waitFDOnEpoll(bootEpfd, backFd, unix.EPOLLOUT, rem); err != nil {
+		log.Printf("[!] Backend bağlantı bekleme hatası (%s://%s): %v", route.NetType, route.NetAddr, err)
+		_ = unix.Close(clientFd)
+		_ = unix.Close(backFd)
+		return
+	}
+	soErr, gErr := unix.GetsockoptInt(backFd, unix.SOL_SOCKET, unix.SO_ERROR)
+	if gErr == nil && soErr != 0 {
+		log.Printf("[!] Backend bağlantı hatası (%s://%s): %v", route.NetType, route.NetAddr, syscall.Errno(soErr))
+		_ = unix.Close(clientFd)
+		_ = unix.Close(backFd)
+		return
+	}
+
+	rem = time.Until(deadline)
+	if rem <= 0 {
+		log.Printf("[!] Backend yazma zaman aşımı (%s://%s)", route.NetType, route.NetAddr)
+		_ = unix.Close(clientFd)
+		_ = unix.Close(backFd)
+		return
+	}
+	if err := writeAllOnEpoll(bootEpfd, backFd, buf[:total], rem); err != nil {
+		log.Printf("[!] Backend yazma hatası (%s://%s): %v", route.NetType, route.NetAddr, err)
+		_ = unix.Close(clientFd)
+		_ = unix.Close(backFd)
+		return
+	}
+
+	_ = unix.EpollCtl(bootEpfd, unix.EPOLL_CTL_DEL, backFd, nil)
+
+	rc := &relayConn{
+		clientFd:    clientFd,
+		backFd:      backFd,
+		activeRoute: route,
+	}
+	w := s.pickWorker()
+	rc.worker = w
+	if err := w.register(rc); err != nil {
+		log.Printf("[!] Worker kayıt hatası: %v", err)
+		_ = unix.Close(clientFd)
+		_ = unix.Close(backFd)
+		return
+	}
+
+	log.Printf("[ROUTE] clientFd=%d -> backFd=%d | host=%q path=%q | pattern=%q -> %s",
+		clientFd, backFd, host, path, route.Pattern, route.Target)
+}
+
+func dialUnixSocket(socketPath string) (int, error) {
+	if len(socketPath) >= len(unix.RawSockaddrUnix{}.Path) {
+		return -1, errors.New("unix socket yolu çok uzun")
+	}
+	fd, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return -1, err
+	}
+	sa := &unix.SockaddrUnix{Name: socketPath}
+	if err := unix.Connect(fd, sa); err != nil && err != unix.EINPROGRESS {
+		unix.Close(fd)
+		return -1, err
+	}
+	return fd, nil
+}
+
+func dialTCPv4(addr string) (int, error) {
+	host, portStr, ok := strings.Cut(addr, ":")
+	if !ok {
+		return -1, errors.New("geçersiz adres")
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		return -1, err
+	}
+	ip4 := strings.Split(host, ".")
+	if len(ip4) != 4 {
+		host = "127.0.0.1"
+		ip4 = []string{"127", "0", "0", "1"}
+	}
+	var b0, b1, b2, b3 int
+	if _, err := fmt.Sscanf(strings.Join(ip4, "."), "%d.%d.%d.%d", &b0, &b1, &b2, &b3); err != nil {
+		return -1, err
+	}
+
+	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_STREAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, unix.IPPROTO_TCP)
+	if err != nil {
+		return -1, err
+	}
+	_ = unix.SetsockoptInt(fd, unix.IPPROTO_TCP, unix.TCP_NODELAY, 1)
+
+	sa := &unix.SockaddrInet4{
+		Port: port,
+		Addr: [4]byte{byte(b0), byte(b1), byte(b2), byte(b3)},
+	}
+	if err := unix.Connect(fd, sa); err != nil && err != unix.EINPROGRESS {
+		unix.Close(fd)
+		return -1, err
+	}
+	return fd, nil
+}
+
+func (s *ProxyServer) Stop() {
+	if !s.shutdown.CompareAndSwap(false, true) {
+		return
+	}
+	close(s.stopCh)
+	for i := 0; i < workerCount; i++ {
+		if s.workers[i] != nil {
+			s.workers[i].notifyWake()
+		}
+	}
+	_ = unix.Close(s.listenFd)
+	log.Println("🛑 Sunucu durduruluyor, 16 epoll worker kapatılıyor...")
 	s.wg.Wait()
 	log.Println("👋 Sunucu güvenli bir şekilde kapatıldı.")
 }
 
-func readInitialRequest(conn net.Conn, buf []byte) (int, error) {
-	total := 0
-	for total < len(buf) {
-		n, err := conn.Read(buf[total:])
-		if n > 0 {
-			total += n
-			if bytes.Contains(buf[:total], headerEndSeq) {
-				return total, nil
-			}
-		}
-		if err != nil {
-			if total > 0 && bytes.Contains(buf[:total], headerEndSeq) {
-				return total, nil
-			}
-			return total, err
-		}
-	}
-	return total, errors.New("header exceeds maxHeaderBytes")
-}
-
-func extractRawFd(conn net.Conn) (int, error) {
-	sc, ok := conn.(interface {
-		SyscallConn() (syscall.RawConn, error)
-	})
-	if !ok {
-		return -1, errors.New("connection does not implement SyscallConn")
-	}
-	rawConn, err := sc.SyscallConn()
-	if err != nil {
-		return -1, err
-	}
-
-	var dupFd int = -1
-	var ctrlErr error
-	err = rawConn.Control(func(fd uintptr) {
-		dupFd, ctrlErr = unix.FcntlInt(fd, unix.F_DUPFD_CLOEXEC, 0)
-	})
-	if err != nil {
-		return -1, err
-	}
-	if ctrlErr != nil {
-		return -1, ctrlErr
-	}
-	return dupFd, nil
-}
-
-func (s *ProxyServer) handleHandshakeAndRoute(clientConn net.Conn, clientIP string) {
-	handedOff := false
-	defer func() {
-		if !handedOff {
-			s.releaseConnSlot()
-		}
-	}()
-
-	_ = clientConn.SetReadDeadline(time.Now().Add(handshakeReadTimeout))
-
-	buf := bufferPool.Get().([]byte)
-	defer bufferPool.Put(buf)
-
-	n, err := readInitialRequest(clientConn, buf)
-	if err != nil || n == 0 {
-		_ = clientConn.Close()
-		return
-	}
-
-	method, host, path, isWS := parseRequestTarget(buf[:n])
-	methodCopy := strings.Clone(method)
-	hostCopy := strings.Clone(host)
-	pathCopy := strings.Clone(path)
-
-	route := resolveRoute(hostCopy, pathCopy)
-	logRequest(clientIP, methodCopy, hostCopy, pathCopy, route)
-
-	if route == nil || route.NetType == "" {
-		_ = clientConn.Close()
-		return
-	}
-
-	_ = clientConn.SetReadDeadline(time.Time{})
-
-	backendConn, err := net.DialTimeout(route.NetType, route.NetAddr, backendDialTimeout)
-	if err != nil {
-		log.Printf("⚠️ Backend bağlantı hatası (%s -> %s): %v", route.Pattern, route.Target, err)
-		_ = clientConn.Close()
-		return
-	}
-
-	if tcpBackend, ok := backendConn.(*net.TCPConn); ok {
-		_ = tcpBackend.SetNoDelay(true)
-		_ = tcpBackend.SetKeepAlive(true)
-		_ = tcpBackend.SetKeepAlivePeriod(30 * time.Second)
-	}
-
-	if !isWS {
-		_ = backendConn.SetWriteDeadline(time.Now().Add(handshakeWriteTimeout))
-	}
-	if _, err := backendConn.Write(buf[:n]); err != nil {
-		log.Printf("⚠️ Backend yazma hatası (%s -> %s): %v", route.Pattern, route.Target, err)
-		_ = backendConn.Close()
-		_ = clientConn.Close()
-		return
-	}
-	_ = backendConn.SetWriteDeadline(time.Time{})
-
-	clientFd, err := extractRawFd(clientConn)
-	if err != nil {
-		_ = backendConn.Close()
-		_ = clientConn.Close()
-		return
-	}
-	_ = clientConn.Close()
-
-	backendFd, err := extractRawFd(backendConn)
-	if err != nil {
-		_ = unix.Close(clientFd)
-		_ = backendConn.Close()
-		return
-	}
-	_ = backendConn.Close()
-
-	idx := s.workerRR.Add(1) % uint64(len(s.workers))
-	worker := s.workers[idx]
-
-	pair := &proxiedPair{
-		id:        s.pairSeq.Add(1),
-		clientIP:  clientIP,
-		target:    route.Target,
-		startedAt: time.Now(),
-		clientFd:  clientFd,
-		backendFd: backendFd,
-		server:    s,
-		worker:    worker,
-		c2b: streamDir{
-			srcFd: clientFd,
-			dstFd: backendFd,
-			pipe:  pipePair{r: -1, w: -1},
-		},
-		b2c: streamDir{
-			srcFd: backendFd,
-			dstFd: clientFd,
-			pipe:  pipePair{r: -1, w: -1},
-		},
-	}
-	pair.touch()
-
-	handedOff = true
-	worker.enqueue(pair)
-}
-
 func printUsage() {
 	log.Println("USAGE:")
-	log.Println("  port=[1881] router=[router.json] max=[4000] workers=[CPU] hsw=[64] hsq=[512] idle=[5m]")
+	log.Println("  port=[1881] router=[router.json] max=[4000]")
 }
 
 func main() {
 	port := argument("port", "1881")
 	routerFile := argument("router", "router.json")
-	maxConnsStr := argument("max", "4000")
-	workersStr := argument("workers", "0")
-	hswStr := argument("hsw", strconv.Itoa(defaultHandshakeWkr))
-	hsqStr := argument("hsq", strconv.Itoa(defaultHandshakeQueue))
-	idleStr := argument("idle", defaultIdleTTL.String())
 
+	maxConnsStr := argument("max", "4000")
 	maxConns, err := strconv.Atoi(maxConnsStr)
 	if err != nil || maxConns <= 0 {
 		maxConns = 4000
-	}
-
-	numWorkers, err := strconv.Atoi(workersStr)
-	if err != nil || numWorkers < 0 {
-		numWorkers = 0
-	}
-
-	numHSWorkers, err := strconv.Atoi(hswStr)
-	if err != nil || numHSWorkers <= 0 {
-		numHSWorkers = defaultHandshakeWkr
-	}
-
-	hsQueueSize, err := strconv.Atoi(hsqStr)
-	if err != nil || hsQueueSize <= 0 {
-		hsQueueSize = defaultHandshakeQueue
-	}
-
-	idleTimeout, err := time.ParseDuration(idleStr)
-	if err != nil || idleTimeout < 0 {
-		idleTimeout = defaultIdleTTL
 	}
 
 	if err := loadRoutes(routerFile); err != nil {
@@ -1254,7 +1125,7 @@ func main() {
 		log.Fatalf("[X] router dosyası yüklenemedi: %v", err)
 	}
 
-	server, err := NewProxyServer(port, maxConns, numWorkers, numHSWorkers, hsQueueSize, idleTimeout)
+	server, err := NewProxyServer(port, maxConns)
 	if err != nil {
 		printUsage()
 		log.Fatalf("[X] sunucu başlatılamadı: %v", err)
