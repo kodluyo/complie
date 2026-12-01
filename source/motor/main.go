@@ -360,12 +360,19 @@ func proxyStreamZeroCopy(src, dst net.Conn, errChan chan<- error) {
 	}
 }
 
+
+
+func printUsage() {
+	fmt.Println("USAGE:")
+	fmt.Println("  port=[1881] router=[router.json] max=[4000]")
+}
+
 func main() {
 	// Özel argument fonksiyonu ile parametreleri okuma
-	port := argument("port", "8080")
-	configPath := argument("config", "router.json")
-
-	// max parametresini string alıp int değerine çevirelim (Varsayılan: 4000)
+	port   := argument("port", "1881")
+	router := argument("router", "router.json")
+	
+	
 	maxConnsStr := argument("max", "4000")
 	maxConns := 4000
 	maxConns, err := strconv.Atoi(maxConnsStr)
@@ -373,13 +380,15 @@ func main() {
 		maxConns = 4000
 	}
 
-	if err := loadRoutes(configPath); err != nil {
-		log.Fatalf("Router dosyası yüklenemedi: %v", err)
+	if err := loadRoutes(router); err != nil {
+		printUsage()
+		log.Fatalf("[X] router dosyası yüklenemedi: %v", err)
 	}
 
 	server, err := NewProxyServer(port, maxConns)
 	if err != nil {
-		log.Fatalf("Sunucu başlatılamadı: %v", err)
+		printUsage()
+		log.Fatalf("[X] sunucu başlatılamadı: %v", err)
 	}
 
 	sigChan := make(chan os.Signal, 1)
@@ -389,10 +398,10 @@ func main() {
 		for sig := range sigChan {
 			switch sig {
 			case syscall.SIGHUP:
-				log.Println("🔄 SIGHUP sinyali alındı, router.json yenileniyor...")
-				_ = loadRoutes(configPath)
+				log.Println("[.] SIGHUP sinyali alındı, router.json yenileniyor...")
+				_ = loadRoutes(router)
 			case syscall.SIGINT, syscall.SIGTERM:
-				log.Println("🛑 Kapatma sinyali alındı...")
+				log.Println("[.] Kapatma sinyali alındı...")
 				server.Stop()
 				os.Exit(0)
 			}
