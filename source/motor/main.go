@@ -363,8 +363,8 @@ func proxyStreamZeroCopy(src, dst net.Conn, errChan chan<- error) {
 
 
 func printUsage() {
-	fmt.Println("USAGE:")
-	fmt.Println("  port=[1881] router=[router.json] max=[4000]")
+	log.Println("USAGE:")
+	log.Println("  port=[1881] router=[router.json] max=[4000]")
 }
 
 func main() {
