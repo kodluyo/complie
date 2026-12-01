@@ -1,0 +1,4 @@
+#!/bin/bash
+sh /complie/lib/message.sh light "BARAJ"
+cd /complie/source/baraj
+sudo /complie/build
