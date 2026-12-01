@@ -1,5 +1,7 @@
 #!/bin/bash
-sudo /complie/install/golang
+if [ ! -e /app/go ]; then
+    sudo /complie/install/golang
+fi
 sudo /complie/install/baraj
 sudo /complie/install/explorer
 sudo /complie/install/terminal
