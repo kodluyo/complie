@@ -1,0 +1,4 @@
+{
+    "/!terminal": "unix:/app/.socket/terminal.sock",
+    "/!explorer": "unix:/app/.socket/explorer.sock"
+}
