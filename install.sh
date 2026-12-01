@@ -5,7 +5,7 @@ curl -fsSL "https://github.com/kodluyo/complie/archive/refs/heads/master.zip" -o
 sudo unzip -oq /tmp/complie.zip -d /tmp/complie_tmp
 sudo cp -rf /tmp/complie_tmp/*/. /complie/
 sudo rm -rf /tmp/complie.zip /tmp/complie_tmp
-sudo chmod +x /complie/install/* /complie/build /complie/servers/*/*
+sudo chmod +x /complie/install/* /complie/build /complie/manage /complie/servers/*/*
 sudo mkdir -p /app/.files
 sudo mkdir -p /app/.socket
 sudo find /complie -type f -exec sed -i 's/\r$//' {} +

@@ -367,7 +367,7 @@ func handleLogin(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 		return
 	}
-	
+
 	const oneYearSeconds = 365 * 24 * 60 * 60
 
 	http.SetCookie(w, &http.Cookie{
@@ -407,6 +407,13 @@ func handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 	defer conn.Close()
 
+	var writeMu sync.Mutex
+	writeWS := func(messageType int, data []byte) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		return conn.WriteMessage(messageType, data)
+	}
+
 	conn.SetReadLimit(4096)
 	conn.SetReadDeadline(time.Now().Add(60 * time.Second))
 	conn.SetPongHandler(func(string) error {
@@ -418,7 +425,7 @@ func handleWS(w http.ResponseWriter, r *http.Request) {
 		ticker := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()
 		for range ticker.C {
-			if err := conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+			if err := writeWS(websocket.PingMessage, nil); err != nil {
 				return
 			}
 		}
@@ -449,7 +456,7 @@ func handleWS(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				return
 			}
-			if err := conn.WriteMessage(websocket.BinaryMessage, buf[:n]); err != nil {
+			if err := writeWS(websocket.BinaryMessage, buf[:n]); err != nil {
 				return
 			}
 		}
