@@ -5,12 +5,19 @@ usage() {
   cat <<'EOF'
 Kullanım:
   manage info port=<PORT> [proto=all|tcp|udp]
+  manage info sock=<SOCKET_PATH>
   manage reload port=<PORT> [proto=all|tcp|udp]
+  manage reload sock=<SOCKET_PATH>
+  manage kill port=<PORT> [proto=all|tcp|udp]
+  manage kill sock=<SOCKET_PATH> [--remove-sock]
 
 Örnekler:
   manage info port=80
-  manage reload port=80
   manage info port=53 proto=udp
+  manage info sock=/app/.socket/example.sock
+  manage reload port=80
+  manage reload sock=/app/.socket/example.sock
+  manage kill sock=/app/.socket/example.sock --remove-sock
 EOF
   exit 1
 }
@@ -25,6 +32,19 @@ parse_port() {
     fi
   fi
   echo "Hata: Geçersiz port parametresi ('$arg'). Beklenen biçim: port=80" >&2
+  exit 1
+}
+
+parse_sock() {
+  local arg="${1:-}"
+  if [[ "$arg" =~ ^sock=(.+)$ ]]; then
+    local sock_path="${BASH_REMATCH[1]}"
+    if [[ -n "$sock_path" ]]; then
+      echo "$sock_path"
+      return 0
+    fi
+  fi
+  echo "Hata: Geçersiz sock parametresi ('$arg'). Beklenen biçim: sock=/app/.socket/example.sock" >&2
   exit 1
 }
 
@@ -111,18 +131,36 @@ get_pids_by_port() {
   echo "$pids"
 }
 
+get_pids_by_sock() {
+  local sock_path="$1"
+  local pids=""
+
+  if [[ ! -e "$sock_path" ]]; then
+    echo ""
+    return 0
+  fi
+
+  if command -v lsof >/dev/null 2>&1; then
+    pids=$(run_priv lsof -t "$sock_path" 2>/dev/null | sort -u || true)
+  fi
+
+  if [[ -z "$pids" ]] && command -v fuser >/dev/null 2>&1; then
+    pids=$(run_priv fuser "$sock_path" 2>/dev/null | tr -s '[:space:]' '\n' | grep -E '^[0-9]+$' | sort -u || true)
+  fi
+
+  echo "$pids"
+}
+
 cmd_info() {
-  local port="$1"
-  local proto="$2"
-  local pids
-  pids=$(get_pids_by_port "$port" "$proto")
+  local target_desc="$1"
+  local pids="$2"
 
   if [[ -z "$pids" ]]; then
-    echo "Port $port ($proto) üzerinde çalışan bir süreç bulunamadı."
+    echo "$target_desc üzerinde çalışan bir süreç bulunamadı."
     return 1
   fi
 
-  echo "Port $port ($proto) kullanan PID(ler): $(echo "$pids" | tr '\n' ' ')"
+  echo "$target_desc kullanan PID(ler): $(echo "$pids" | tr '\n' ' ')"
   for pid in $pids; do
     if run_priv kill -0 "$pid" 2>/dev/null; then
       ps -fp "$pid"
@@ -131,13 +169,11 @@ cmd_info() {
 }
 
 cmd_reload() {
-  local port="$1"
-  local proto="$2"
-  local pids
-  pids=$(get_pids_by_port "$port" "$proto")
+  local target_desc="$1"
+  local pids="$2"
 
   if [[ -z "$pids" ]]; then
-    echo "Port $port ($proto) üzerinde yeniden yüklenecek süreç bulunamadı." >&2
+    echo "$target_desc üzerinde yeniden yüklenecek süreç bulunamadı." >&2
     return 1
   fi
 
@@ -152,23 +188,113 @@ cmd_reload() {
   done
 }
 
+cmd_kill() {
+  local target_desc="$1"
+  local pids="$2"
+  local sock_path="${3:-}"
+  local remove_sock="${4:-0}"
+
+  if [[ -z "$pids" ]]; then
+    echo "$target_desc üzerinde sonlandırılacak süreç bulunamadı." >&2
+    if [[ -n "$sock_path" && "$remove_sock" -eq 1 && -e "$sock_path" ]]; then
+      echo "Artakalan soket dosyası siliniyor: $sock_path"
+      run_priv rm -f "$sock_path"
+    fi
+    return 1
+  fi
+
+  for pid in $pids; do
+    if ! run_priv kill -0 "$pid" 2>/dev/null; then
+      continue
+    fi
+
+    echo "PID $pid için SIGTERM gönderiliyor..."
+    if ! run_priv kill -TERM "$pid" 2>/dev/null; then
+      echo "Hata: PID $pid için SIGTERM gönderilemedi." >&2
+      return 1
+    fi
+
+    local waited=0
+    while run_priv kill -0 "$pid" 2>/dev/null && (( waited < 5 )); do
+      sleep 1
+      ((waited += 1))
+    done
+
+    if run_priv kill -0 "$pid" 2>/dev/null; then
+      echo "PID $pid kapanmadı, SIGKILL gönderiliyor..."
+      if run_priv kill -KILL "$pid" 2>/dev/null; then
+        echo "PID $pid: SIGKILL ile sonlandırıldı."
+      else
+        echo "Hata: PID $pid için SIGKILL gönderilemedi." >&2
+        return 1
+      fi
+    else
+      echo "PID $pid: Başarıyla sonlandırıldı."
+    fi
+  done
+
+  if [[ -n "$sock_path" && "$remove_sock" -eq 1 && -e "$sock_path" ]]; then
+    echo "Soket dosyası siliniyor: $sock_path"
+    run_priv rm -f "$sock_path"
+  fi
+}
+
 main() {
   if (( $# < 2 )); then
     usage
   fi
 
   local subcommand="$1"
-  local port
-  local proto
-  port=$(parse_port "$2")
-  proto=$(parse_proto "${3:-proto=all}")
+  local target_arg="$2"
+  local target_desc=""
+  local pids=""
+  local sock_path=""
+  local remove_sock=0
+
+  case "$target_arg" in
+    port=*)
+      local port proto
+      port=$(parse_port "$target_arg")
+      proto=$(parse_proto "${3:-proto=all}")
+      if (( $# > 3 )); then
+        echo "Hata: 'port=' için beklenmeyen ek argümanlar." >&2
+        usage
+      fi
+      target_desc="Port $port ($proto)"
+      pids=$(get_pids_by_port "$port" "$proto")
+      ;;
+    sock=*)
+      sock_path=$(parse_sock "$target_arg")
+      if (( $# > 3 )); then
+        echo "Hata: 'sock=' için beklenmeyen ek argümanlar." >&2
+        usage
+      fi
+      if (( $# == 3 )); then
+        if [[ "$3" == "--remove-sock" && "$subcommand" == "kill" ]]; then
+          remove_sock=1
+        else
+          echo "Hata: Geçersiz ek parametre ('$3')." >&2
+          usage
+        fi
+      fi
+      target_desc="Socket $sock_path"
+      pids=$(get_pids_by_sock "$sock_path")
+      ;;
+    *)
+      echo "Hata: Geçersiz hedef parametresi ('$target_arg'). Beklenen: port=<PORT> veya sock=<YOL>" >&2
+      usage
+      ;;
+  esac
 
   case "$subcommand" in
     info)
-      cmd_info "$port" "$proto"
+      cmd_info "$target_desc" "$pids"
       ;;
     reload)
-      cmd_reload "$port" "$proto"
+      cmd_reload "$target_desc" "$pids"
+      ;;
+    kill)
+      cmd_kill "$target_desc" "$pids" "$sock_path" "$remove_sock"
       ;;
     *)
       echo "Hata: Bilinmeyen komut '$subcommand'" >&2
