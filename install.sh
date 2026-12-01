@@ -6,6 +6,8 @@ sudo unzip -oq /tmp/complie.zip -d /tmp/complie_tmp
 sudo cp -rf /tmp/complie_tmp/*/. /complie/
 sudo rm -rf /tmp/complie.zip /tmp/complie_tmp
 sudo chmod +x /complie/install/* /complie/build
+sudo mkdir -p /app/.files
+sudo mkdir -p /app/.socket
 sudo find /complie -type f -exec sed -i 's/\r$//' {} +
 
 # sudo /complie/install/php

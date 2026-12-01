@@ -1,16 +1,20 @@
 package main
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -24,13 +28,49 @@ type ResizeMessage struct {
 	Rows uint16 `json:"rows"`
 }
 
+type authConfig struct {
+	pass    string
+	forwVal string
+}
+
+var (
+	cfg  authConfig
+	mu   sync.RWMutex
+	path string
+)
+
+func randomHex(byteLen int) string {
+	if byteLen < 1 {
+		byteLen = 1
+	}
+	b := make([]byte, byteLen)
+	if _, err := rand.Read(b); err != nil {
+		log.Fatalf("[X] rastgele deger uretilemedi: %v", err)
+	}
+	return strings.ToUpper(hex.EncodeToString(b))
+}
+
+func printUsage() {
+	fmt.Println("USAGE:")
+	fmt.Println("port=(listener port or unixsocket) [pass=PAROLA] [path=/!terminal] [name=root]")
+}
+
 func isUnixSocketAddr(target string) bool {
 	return strings.HasPrefix(target, "/") || strings.HasPrefix(target, "./") || strings.HasSuffix(target, ".sock")
 }
 
+func normalizeAddr(target string) (network string, addr string) {
+	if isUnixSocketAddr(target) {
+		return "unix", target
+	}
+	if !strings.Contains(target, ":") {
+		return "tcp", ":" + target
+	}
+	return "tcp", target
+}
+
 func isLocalRequest(r *http.Request) bool {
-	// Unix socket bağlantılarında RemoteAddr IP:Port formatında değildir
-	if r.RemoteAddr == "" || r.RemoteAddr == "@" || !strings.Contains(r.RemoteAddr, ":") && !strings.Contains(r.RemoteAddr, ".") {
+	if r.RemoteAddr == "" || r.RemoteAddr == "@" || (!strings.Contains(r.RemoteAddr, ":") && !strings.Contains(r.RemoteAddr, ".")) {
 		return true
 	}
 
@@ -41,31 +81,59 @@ func isLocalRequest(r *http.Request) bool {
 	return host == "127.0.0.1" || host == "::1" || host == "localhost"
 }
 
-var upgrader = websocket.Upgrader{
-	CheckOrigin: func(r *http.Request) bool {
-		return isLocalRequest(r)
-	},
+func isAllowedOrigin(r *http.Request) bool {
+	if isLocalRequest(r) {
+		return true
+	}
+
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return true
+	}
+
+	u, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+
+	targetHost := r.Header.Get("X-Forwarded-Host")
+	if targetHost == "" {
+		targetHost = r.Host
+	}
+
+	return strings.EqualFold(u.Host, targetHost)
 }
 
-const htmlContent = `<!DOCTYPE html>
+var upgrader = websocket.Upgrader{
+	CheckOrigin: isAllowedOrigin,
+}
+
+func renderLoginHTML(basePath string) string {
+	loginAction := strings.TrimRight(basePath, "/") + "/login"
+	return `<!DOCTYPE html>
 <html>
 <head>
   <meta charset="utf-8" />
-  <link type="image/x-icon" rel="shortcut icon" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAABTklEQVR4AeyawQ3CMAxFC0cYB9aAdWAEWAfWgHHgCu7NjfLlcEmL/0exRBxZqb+fG1qxHsg/EoAcgEEEiAByBdQC5ADoJqgWUAuQK6AWIAeg6RTYmUgvsw+wg/lrI4o71YJ6++haoBRYApSKsM1FAFvFy3w9Aeiu/bCgjRkaN1uonRBR3AXEdT0dvAB2PXxDAvDVfJqxCJjqwTfzBDwt/a3ZqrC9zd9maBxtoYwZ51HcGcRdzd9teAG6bbqkjSTAkqoxx7WIgDlU77lntJcIiBTKvu4J0NNg9mrX8vME1NbT+yRA+hIHCYoAJ5CeBp0YNF/VAjSlBomKACAMjVsEZCv1r/m0EIB+H4xvfke7g02juK5vf8E1Nv1FBsWm8LcQkCJRlIQEQMqw+EUAS6VRniIAKcPiFwEslUZ5igCkDItfBLBUGuX59wSgxFr9XwAAAP//vIyVjAAAAAZJREFUAwCC30CBHSGbYAAAAABJRU5ErkJggg==">
-  <title>ⵌ Terminal</title>
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/xterm/css/xterm.css" />
+  <title>Auth Required</title>
   <style>
     html, body {
       margin: 0;
       padding: 0;
       height: 100%;
       width: 100%;
-      background: black;
-      overflow: hidden;
+      background: #0d0d0d;
+      color: #eee;
+      font-family: monospace;
+      display: flex;
+      align-items: center;
+      justify-content: center;
     }
-    #terminal {
-      height: 100vh;
-      width: 100vw;
+    .box {
+      width: 340px;
+      padding: 24px;
+      border: 1px solid #2b2b2b;
+      background: #151515;
+      border-radius: 6px;
     }
     input {
       width: 100%;
@@ -83,7 +151,7 @@ const htmlContent = `<!DOCTYPE html>
       width: 100%;
       padding: 10px;
       margin-top: 10px;
-      background: #333;
+      background: #2b2b2b;
       color: white;
       border: none;
       border-radius: 5px;
@@ -92,7 +160,37 @@ const htmlContent = `<!DOCTYPE html>
       cursor: pointer;
     }
     button:hover {
-      background: #444;
+      background: #3d3d3d;
+    }
+  </style>
+</head>
+<body>
+  <form class="box" method="POST" action="` + loginAction + `">
+    <input type="password" name="password" placeholder="Password" autocomplete="off" required autofocus />
+    <button type="submit">ENTER</button>
+  </form>
+</body>
+</html>`
+}
+
+const terminalHTML = `<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>ⵌ Terminal</title>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/xterm/css/xterm.css" />
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      width: 100%;
+      background: black;
+      overflow: hidden;
+    }
+    #terminal {
+      height: 100vh;
+      width: 100vw;
     }
   </style>
 </head>
@@ -106,7 +204,7 @@ const htmlContent = `<!DOCTYPE html>
       macOptionIsMeta: true,
       scrollback: 1000
     });
-    
+
     const fitAddon = new FitAddon.FitAddon();
     term.loadAddon(fitAddon);
     term.open(document.getElementById('terminal'));
@@ -128,8 +226,9 @@ const htmlContent = `<!DOCTYPE html>
 
     function init() {
       const protocol = location.protocol === "http:" ? "ws" : "wss";
-      const wsUrl = protocol+"://"+(location.host + "/" + location.pathname + "/ws").split(/\/+/).join("/");
-      
+      const basePath = location.pathname.replace(/\/+$/, "");
+      const wsUrl = protocol + "://" + location.host + basePath + "/ws";
+
       socket = new WebSocket(wsUrl);
       socket.binaryType = "arraybuffer";
 
@@ -148,10 +247,10 @@ const htmlContent = `<!DOCTYPE html>
         const data = new Uint8Array(event.data);
         term.write(new TextDecoder("utf-8", { fatal: false }).decode(data));
       };
-      
+
       socket.onclose = () => {
         term.write("┌────────────────────────────────────────────────┐\r\n");
-        term.write('│ !!!     Disconnected from terminal. Retry   !!! │\r\n');
+        term.write("│ !!!     Disconnected from terminal. Retry   !!! │\r\n");
         term.write("└────────────────────────────────────────────────┘\r\n");
         setTimeout(init, 2000);
       };
@@ -233,12 +332,71 @@ func logWithIP(r *http.Request, format string, v ...interface{}) {
 	fmt.Printf("%s %s\n", ip, msg)
 }
 
+func isAuthenticated(r *http.Request) bool {
+	mu.RLock()
+	defer mu.RUnlock()
+
+	cAuth, err1 := r.Cookie("terminal_auth")
+	cForw, err2 := r.Cookie("terminal_forw")
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	return cAuth.Value == cfg.pass && cForw.Value == cfg.forwVal
+}
+
+func handleLogin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "Bad Request", http.StatusBadRequest)
+		return
+	}
+
+	mu.RLock()
+	expectedPass := cfg.pass
+	forwVal := cfg.forwVal
+	mu.RUnlock()
+
+	submittedPass := strings.TrimSpace(r.FormValue("password"))
+
+	if submittedPass != expectedPass {
+		logWithIP(r, "AUTH> Failed login attempt")
+		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		return
+	}
+	
+	const oneYearSeconds = 365 * 24 * 60 * 60
+
+	http.SetCookie(w, &http.Cookie{
+		Name:     "terminal_auth",
+		Value:    expectedPass,
+		Path:     "/",
+		MaxAge:   oneYearSeconds,
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+	})
+	http.SetCookie(w, &http.Cookie{
+		Name:     "terminal_forw",
+		Value:    forwVal,
+		Path:     "/",
+		MaxAge:   oneYearSeconds,
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+	})
+
+	logWithIP(r, "AUTH> Authenticated successfully")
+	http.Redirect(w, r, path, http.StatusFound)
+}
+
 func handleWS(w http.ResponseWriter, r *http.Request) {
 	logWithIP(r, "REQUEST> WS Connection -> %s", r.URL.Path)
 
-	if access(r) {
-		logWithIP(r, "REQUEST> Forbidden WS access attempt")
-		http.Error(w, "Permission Denied: 127.0.0.1", http.StatusForbidden)
+	if !isAuthenticated(r) {
+		logWithIP(r, "REQUEST> Unauthorized WS attempt")
+		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 		return
 	}
 
@@ -345,35 +503,26 @@ func handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func access(r *http.Request) bool {
-	return !isLocalRequest(r)
-}
-
 func createListener(target string) (net.Listener, string, error) {
-	if isUnixSocketAddr(target) {
-		dir := filepath.Dir(target)
+	network, addr := normalizeAddr(target)
+	if network == "unix" {
+		dir := filepath.Dir(addr)
 		if dir != "." && dir != "" {
 			if err := os.MkdirAll(dir, 0755); err != nil {
 				return nil, "", fmt.Errorf("socket dizini olusturulamadi: %w", err)
 			}
 		}
-		// Önceki çalışmadan kalan socket dosyasını temizle
-		if err := os.Remove(target); err != nil && !os.IsNotExist(err) {
+		if err := os.Remove(addr); err != nil && !os.IsNotExist(err) {
 			return nil, "", fmt.Errorf("eski socket dosyasi silinemedi: %w", err)
 		}
-		ln, err := net.Listen("unix", target)
+		ln, err := net.Listen("unix", addr)
 		if err != nil {
 			return nil, "", err
 		}
-		// Reverse proxy (Nginx, Caddy vb.) erişebilsin diye socket izni
-		_ = os.Chmod(target, 0666)
+		_ = os.Chmod(addr, 0666)
 		return ln, "unix", nil
 	}
 
-	addr := target
-	if !strings.Contains(target, ":") {
-		addr = ":" + target
-	}
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return nil, "", err
@@ -381,20 +530,49 @@ func createListener(target string) (net.Listener, string, error) {
 	return ln, "tcp", nil
 }
 
+func argument(key string, defaults ...string) string {
+	prefix := key + "="
+	for _, arg := range os.Args[1:] {
+		if strings.HasPrefix(arg, prefix) {
+			val := strings.TrimPrefix(arg, prefix)
+			val = strings.Trim(val, `"'`)
+			return val
+		}
+	}
+	if len(defaults) > 0 {
+		return defaults[0]
+	}
+	return ""
+}
+
 func main() {
 	port := argument("port")
-	base := argument("base")
+	path = argument("path", "/!terminal")
+	path = "/" + strings.Trim(path, "/")
+	pass := argument("pass")
+
 	if port == "" {
-		log.Fatal("[X] server port not defined")
+		printUsage()
 		return
 	}
+
+	if pass == "" {
+		pass = randomHex(8) // 16 hex karakter
+	}
+	forwVal := randomHex(16) // 32 hex karakter
+
+	mu.Lock()
+	cfg = authConfig{
+		pass:    pass,
+		forwVal: forwVal,
+	}
+	mu.Unlock()
 
 	listener, mode, err := createListener(port)
 	if err != nil {
 		log.Fatalf("[X] listener error (%s): %v", port, err)
 	}
 
-	// Kapanırken Unix socket dosyasını temizle
 	if mode == "unix" {
 		sigChan := make(chan os.Signal, 1)
 		signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
@@ -406,67 +584,27 @@ func main() {
 		}()
 	}
 
-	table("TERMINAL STARTED:" + port)
-	write("mode=", mode)
-	write("port=", port)
-	write("base=", base)
-	write(base + "/ws")
+	fmt.Printf("[*] Listener aktif (%s): %s\n", mode, listener.Addr().String())
+	fmt.Printf("    Pass: %s\n", pass)
 
-	http.HandleFunc(base+"/ws", func(w http.ResponseWriter, r *http.Request) {
-		handleWS(w, r)
-	})
+	wsPath := path + "/ws"
 
-	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+	http.HandleFunc(path+"/login", handleLogin)
+	http.HandleFunc(wsPath, handleWS)
+	http.HandleFunc(path+"/", func(w http.ResponseWriter, r *http.Request) {
 		logWithIP(r, "REQUEST> HTTP GET %s", r.URL.Path)
-
-		if access(r) {
-			logWithIP(r, "REQUEST> Forbidden HTTP access attempt")
-			http.Error(w, "Permission Denied: 127.0.0.1", http.StatusForbidden)
-			return
-		}
 
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate, private")
 		w.Header().Set("Pragma", "no-cache")
-		w.Write([]byte(htmlContent))
+
+		if !isAuthenticated(r) {
+			_, _ = w.Write([]byte(renderLoginHTML(path)))
+			return
+		}
+
+		_, _ = w.Write([]byte(terminalHTML))
 	})
 
 	log.Fatal(http.Serve(listener, nil))
-}
-
-func argument(key string, defaults ...string) string {
-	response := ""
-	for _, arg := range os.Args {
-		if strings.HasPrefix(arg, key+"=") {
-			response = strings.SplitN(arg, "=", 2)[1]
-			response = strings.Trim(response, "\"")
-			return response
-		}
-	}
-	if len(defaults) > 0 {
-		return defaults[0]
-	}
-	return ""
-}
-
-func write(values ...interface{}) {
-	originalFlags := log.Flags()
-	log.SetFlags(0)
-	log.Println(values...)
-	log.SetFlags(originalFlags)
-}
-
-func center(text string) string {
-	const width = 48
-	if len(text) >= width {
-		return text
-	}
-	padding := (width - len(text)) / 2
-	return strings.Repeat(" ", padding) + text + strings.Repeat(" ", width-len(text)-padding)
-}
-
-func table(name string) {
-	write("╔════════════════════════════════════════════════╗")
-	write("║" + center(name) + "║")
-	write("╚════════════════════════════════════════════════╝")
 }

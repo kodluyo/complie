@@ -2,8 +2,10 @@ package main
 
 import (
 	"archive/zip"
+	"crypto/rand"
 	"embed"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,6 +26,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -35,6 +38,11 @@ const (
 	maxArchiveFiles = 10000
 )
 
+type authConfig struct {
+	pass    string
+	forwVal string
+}
+
 type server struct {
 	root       string
 	mountPath  string
@@ -43,6 +51,8 @@ type server struct {
 	user       string
 	password   string
 	showFolder bool
+	auth       authConfig
+	mu         sync.RWMutex
 }
 
 //go:embed public/index.html public/script.js public/style.css
@@ -61,17 +71,111 @@ type fileItem struct {
 	Thumbnail string      `json:"thumbnail,omitempty"`
 }
 
+func randomHex(byteLen int) string {
+	if byteLen < 1 {
+		byteLen = 1
+	}
+	b := make([]byte, byteLen)
+	if _, err := rand.Read(b); err != nil {
+		log.Fatalf("[X] rastgele deger uretilemedi: %v", err)
+	}
+	return strings.ToUpper(hex.EncodeToString(b))
+}
+
+func renderLoginHTML(basePath string) string {
+	loginAction := strings.TrimRight(basePath, "/") + "/login"
+	return `<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Auth Required</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      width: 100%;
+      background: #0d0d0d;
+      color: #eee;
+      font-family: monospace;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .box {
+      width: 340px;
+      padding: 24px;
+      border: 1px solid #2b2b2b;
+      background: #151515;
+      border-radius: 6px;
+    }
+    input {
+      width: 100%;
+      padding: 10px;
+      margin: 8px 0;
+      border: 1px solid #333;
+      background: #222;
+      color: #fff;
+      border-radius: 5px;
+      text-align: center;
+      font-family: monospace;
+      box-sizing: border-box;
+    }
+    button {
+      width: 100%;
+      padding: 10px;
+      margin-top: 10px;
+      background: #2b2b2b;
+      color: white;
+      border: none;
+      border-radius: 5px;
+      font-family: monospace;
+      text-align: center;
+      cursor: pointer;
+    }
+    button:hover {
+      background: #3d3d3d;
+    }
+  </style>
+</head>
+<body>
+  <form class="box" method="POST" action="` + html.EscapeString(loginAction) + `">
+    <input type="password" name="password" placeholder="Password" autocomplete="off" required autofocus />
+    <button type="submit">ENTER</button>
+  </form>
+</body>
+</html>`
+}
+
+
+func printUsage() {
+	fmt.Println("USAGE:")
+	fmt.Println("  port=(tcp or unixsocket) [path=/!explorer] [pass=RANDOM] [root=/]")
+	fmt.Println()
+	fmt.Println("OPTIONS:")
+	fmt.Println("  port=ADDR   Dinlenecek TCP adresi/portu veya Unix socket yolu (zorunlu)")
+	fmt.Println("              Ornek: port=8080, port=0.0.0.0:8080, port=/tmp/explorer.sock")
+	fmt.Println("  path=PATH   Uygulama mount yolu (varsayilan: /!explorer)")
+	fmt.Println("  pass=PASS   Giris parolasi (varsayilan: 16 karakterlik RANDOM hex)")
+	fmt.Println("  root=DIR    Dosya yoneticisi kok dizini (varsayilan: /)")
+	fmt.Println()
+	fmt.Println("EXAMPLES:")
+	fmt.Println("  ./app port=8080")
+	fmt.Println("  ./app port=/tmp/explorer.sock path=/!explorer pass=1234 root=/var/www")
+}
+
 func main() {
 	port := argument("port", "none")
 	root := argument("root", "/")
-	path := argument("path", "/explorer/")
+	rawPath := argument("path", "/!explorer/")
+	pass := argument("pass")
 
-	if port == "none" {
-		log.Println("port=0.0.0.0:80 or port=/tmp/socket gibi bir adresi belirtin")		
+	if port == "" || port == "none" {
+		printUsage()
 		log.Fatalf("[X] Missing port argument")
-	}	
-
-	path, err := normalizeMountPath(path)
+	}
+	
+	mountPath, err := normalizeMountPath(rawPath)
 	if err != nil {
 		log.Fatalf("[X] Invalid FILE_MANAGER_PATH: %v", err)
 	}
@@ -97,13 +201,23 @@ func main() {
 		log.Fatalf("[X] File root must be an accessible directory: %s", root)
 	}
 
+	if pass == "" {
+		pass = randomHex(8)
+	}
+	forwVal := randomHex(16)
+
 	s := &server{
 		root:       root,
-		mountPath:  path,
+		mountPath:  mountPath,
 		readOnly:   strings.EqualFold(os.Getenv("FILE_MANAGER_READ_ONLY"), "true"),
 		extensions: parseExtensions(os.Getenv("FILE_MANAGER_EXTENSIONS")),
 		showFolder: strings.EqualFold(os.Getenv("FILE_MANAGER_SHOW_FOLDER_SIZE"), "true"),
+		auth: authConfig{
+			pass:    pass,
+			forwVal: forwVal,
+		},
 	}
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", s.route)
 
@@ -122,6 +236,8 @@ func main() {
 	}
 
 	log.Printf("[+] Sunucu başlatıldı: %s", listener.Addr().String())
+	log.Printf("    Path: %s", mountPath)
+	log.Printf("    Pass: %s", pass)
 	if err := httpServer.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("[X] Sunucu hatası: %v", err)
 	}
@@ -152,35 +268,128 @@ func listenAny(addr string) (net.Listener, error) {
 }
 
 func normalizeMountPath(value string) (string, error) {
-	value = strings.TrimRight(value, "/")
-	if value == "" || !strings.HasPrefix(value, "/") || strings.ContainsAny(value, "\\?#\x00") {
-		return "", errors.New("must be an absolute URL path such as /editor/")
+	trimmed := strings.Trim(strings.TrimSpace(value), "/")
+	if trimmed == "" {
+		return "", errors.New("must be a non-empty URL path such as /explorer/")
 	}
-	for _, part := range strings.Split(strings.TrimPrefix(value, "/"), "/") {
+	normalized := "/" + trimmed
+	if strings.ContainsAny(normalized, "\\?#\x00") {
+		return "", errors.New("must be a valid URL path such as /explorer/")
+	}
+	for _, part := range strings.Split(trimmed, "/") {
 		if part == "" || part == "." || part == ".." {
 			return "", errors.New("must not contain empty, . or .. path segments")
 		}
 	}
-	return value, nil
+	return normalized, nil
+}
+
+func (s *server) isAuthenticated(r *http.Request) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	cAuth, err1 := r.Cookie("explorer_auth")
+	cForw, err2 := r.Cookie("explorer_forw")
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	return cAuth.Value == s.auth.pass && cForw.Value == s.auth.forwVal
+}
+
+func (s *server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "Bad Request", http.StatusBadRequest)
+		return
+	}
+
+	s.mu.RLock()
+	expectedPass := s.auth.pass
+	forwVal := s.auth.forwVal
+	s.mu.RUnlock()
+
+	submittedPass := strings.TrimSpace(r.FormValue("password"))
+	if submittedPass != expectedPass {
+		log.Printf("%s AUTH> Failed login attempt", r.RemoteAddr)
+		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		return
+	}
+
+	const oneYearSeconds = 365 * 24 * 60 * 60
+
+	http.SetCookie(w, &http.Cookie{
+		Name:     "explorer_auth",
+		Value:    expectedPass,
+		Path:     "/",
+		MaxAge:   oneYearSeconds,
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+	})
+	http.SetCookie(w, &http.Cookie{
+		Name:     "explorer_forw",
+		Value:    forwVal,
+		Path:     "/",
+		MaxAge:   oneYearSeconds,
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+	})
+
+	log.Printf("%s AUTH> Authenticated successfully", r.RemoteAddr)
+	http.Redirect(w, r, s.mountPath+"/", http.StatusFound)
 }
 
 func (s *server) route(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path == s.mountPath {
-		s.handle(w, r)
+	loginRoute := s.mountPath + "/login"
+	if r.URL.Path == loginRoute {
+		s.handleLogin(w, r)
 		return
 	}
 
 	rootRoute := s.mountPath + "/root"
 	if r.URL.Path == rootRoute || strings.HasPrefix(r.URL.Path, rootRoute+"/") {
+		if !s.isAuthenticated(r) {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate, private")
+			_, _ = w.Write([]byte(renderLoginHTML(s.mountPath)))
+			return
+		}
 		s.serveUI(w, r, rootRoute)
 		return
 	}
 
+	if r.URL.Path == s.mountPath || r.URL.Path == s.mountPath+"/" {
+		if !s.isAuthenticated(r) {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate, private")
+			_, _ = w.Write([]byte(renderLoginHTML(s.mountPath)))
+			return
+		}
+		if r.URL.Path == s.mountPath+"/" && r.URL.RawQuery == "" {
+			http.Redirect(w, r, rootRoute, http.StatusFound)
+			return
+		}
+		s.handle(w, r)
+		return
+	}
+
 	if r.URL.Path == s.mountPath+"/script.js" {
+		if !s.isAuthenticated(r) {
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			return
+		}
 		s.serveAsset(w, r, "public/script.js", "text/javascript; charset=utf-8")
 		return
 	}
 	if r.URL.Path == s.mountPath+"/style.css" {
+		if !s.isAuthenticated(r) {
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			return
+		}
 		s.serveAsset(w, r, "public/style.css", "text/css; charset=utf-8")
 		return
 	}
@@ -256,6 +465,11 @@ func (s *server) handle(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Referrer-Policy", "same-origin")
 	w.Header().Set("X-Frame-Options", "DENY")
 	log.Printf("%s %s %s", r.Method, r.RemoteAddr, r.URL.Path)
+
+	if !s.isAuthenticated(r) {
+		writeError(w, http.StatusUnauthorized, "Unauthorized")
+		return
+	}
 
 	if r.Method == http.MethodPost && !sameOrigin(r) {
 		http.Error(w, "Cross-origin request rejected", http.StatusForbidden)
