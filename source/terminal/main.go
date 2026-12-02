@@ -1,14 +1,11 @@
 package main
 
 import (
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -28,27 +25,7 @@ type ResizeMessage struct {
 	Rows uint16 `json:"rows"`
 }
 
-type authConfig struct {
-	pass    string
-	forwVal string
-}
-
-var (
-	cfg  authConfig
-	mu   sync.RWMutex
-	path string
-)
-
-func randomHex(byteLen int) string {
-	if byteLen < 1 {
-		byteLen = 1
-	}
-	b := make([]byte, byteLen)
-	if _, err := rand.Read(b); err != nil {
-		log.Fatalf("[X] rastgele deger uretilemedi: %v", err)
-	}
-	return strings.ToUpper(hex.EncodeToString(b))
-}
+var upgrader = websocket.Upgrader{}
 
 func printUsage() {
 	fmt.Println("USAGE:")
@@ -67,110 +44,6 @@ func normalizeAddr(target string) (network string, addr string) {
 		return "tcp", ":" + target
 	}
 	return "tcp", target
-}
-
-func isLocalRequest(r *http.Request) bool {
-	if r.RemoteAddr == "" || r.RemoteAddr == "@" || (!strings.Contains(r.RemoteAddr, ":") && !strings.Contains(r.RemoteAddr, ".")) {
-		return true
-	}
-
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		host = r.RemoteAddr
-	}
-	return host == "127.0.0.1" || host == "::1" || host == "localhost"
-}
-
-func isAllowedOrigin(r *http.Request) bool {
-	if isLocalRequest(r) {
-		return true
-	}
-
-	origin := r.Header.Get("Origin")
-	if origin == "" {
-		return true
-	}
-
-	u, err := url.Parse(origin)
-	if err != nil {
-		return false
-	}
-
-	targetHost := r.Header.Get("X-Forwarded-Host")
-	if targetHost == "" {
-		targetHost = r.Host
-	}
-
-	return strings.EqualFold(u.Host, targetHost)
-}
-
-var upgrader = websocket.Upgrader{
-	CheckOrigin: isAllowedOrigin,
-}
-
-func renderLoginHTML(basePath string) string {
-	loginAction := strings.TrimRight(basePath, "/") + "/login"
-	return `<!DOCTYPE html>
-<html>
-<head>
-  <meta charset="utf-8" />
-  <title>Auth Required</title>
-  <style>
-    html, body {
-      margin: 0;
-      padding: 0;
-      height: 100%;
-      width: 100%;
-      background: #0d0d0d;
-      color: #eee;
-      font-family: monospace;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-    }
-    .box {
-      width: 340px;
-      padding: 24px;
-      border: 1px solid #2b2b2b;
-      background: #151515;
-      border-radius: 6px;
-    }
-    input {
-      width: 100%;
-      padding: 10px;
-      margin: 8px 0;
-      border: 1px solid #333;
-      background: #222;
-      color: #fff;
-      border-radius: 5px;
-      text-align: center;
-      font-family: monospace;
-      box-sizing: border-box;
-    }
-    button {
-      width: 100%;
-      padding: 10px;
-      margin-top: 10px;
-      background: #2b2b2b;
-      color: white;
-      border: none;
-      border-radius: 5px;
-      font-family: monospace;
-      text-align: center;
-      cursor: pointer;
-    }
-    button:hover {
-      background: #3d3d3d;
-    }
-  </style>
-</head>
-<body>
-  <form class="box" method="POST" action="` + loginAction + `">
-    <input type="password" name="password" placeholder="Password" autocomplete="off" required autofocus />
-    <button type="submit">ENTER</button>
-  </form>
-</body>
-</html>`
 }
 
 const terminalHTML = `<!DOCTYPE html>
@@ -300,105 +173,8 @@ const terminalHTML = `<!DOCTYPE html>
 </body>
 </html>`
 
-func getRealIP(r *http.Request) string {
-	forwarded := r.Header.Get("X-Forwarded-For")
-	if forwarded != "" {
-		ips := strings.Split(forwarded, ",")
-		clientIP := strings.TrimSpace(ips[0])
-		if clientIP != "" {
-			return clientIP
-		}
-	}
-
-	realIP := r.Header.Get("X-Real-IP")
-	if realIP != "" {
-		return realIP
-	}
-
-	if r.RemoteAddr == "" || r.RemoteAddr == "@" {
-		return "unix-socket"
-	}
-
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
-	}
-	return host
-}
-
-func logWithIP(r *http.Request, format string, v ...interface{}) {
-	ip := getRealIP(r)
-	msg := fmt.Sprintf(format, v...)
-	fmt.Printf("%s %s\n", ip, msg)
-}
-
-func isAuthenticated(r *http.Request) bool {
-	mu.RLock()
-	defer mu.RUnlock()
-
-	cAuth, err1 := r.Cookie("terminal_auth")
-	cForw, err2 := r.Cookie("terminal_forw")
-	if err1 != nil || err2 != nil {
-		return false
-	}
-	return cAuth.Value == cfg.pass && cForw.Value == cfg.forwVal
-}
-
-func handleLogin(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
-		return
-	}
-
-	if err := r.ParseForm(); err != nil {
-		http.Error(w, "Bad Request", http.StatusBadRequest)
-		return
-	}
-
-	mu.RLock()
-	expectedPass := cfg.pass
-	forwVal := cfg.forwVal
-	mu.RUnlock()
-
-	submittedPass := strings.TrimSpace(r.FormValue("password"))
-
-	if submittedPass != expectedPass {
-		logWithIP(r, "AUTH> Failed login attempt")
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
-		return
-	}
-
-	const oneYearSeconds = 365 * 24 * 60 * 60
-
-	http.SetCookie(w, &http.Cookie{
-		Name:     "terminal_auth",
-		Value:    expectedPass,
-		Path:     "/",
-		MaxAge:   oneYearSeconds,
-		HttpOnly: true,
-		SameSite: http.SameSiteLaxMode,
-	})
-	http.SetCookie(w, &http.Cookie{
-		Name:     "terminal_forw",
-		Value:    forwVal,
-		Path:     "/",
-		MaxAge:   oneYearSeconds,
-		HttpOnly: true,
-		SameSite: http.SameSiteLaxMode,
-	})
-
-	logWithIP(r, "AUTH> Authenticated successfully")
-	http.Redirect(w, r, path, http.StatusFound)
-}
-
 func handleWS(w http.ResponseWriter, r *http.Request) {
-	logWithIP(r, "REQUEST> WS Connection -> %s", r.URL.Path)
-
-	if !isAuthenticated(r) {
-		logWithIP(r, "REQUEST> Unauthorized WS attempt")
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
-		return
-	}
+	log.Printf("%s REQUEST> WS Connection -> %s", r.RemoteAddr, r.URL.Path)
 
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
@@ -489,7 +265,7 @@ func handleWS(w http.ResponseWriter, r *http.Request) {
 			switch b {
 			case '\r', '\n':
 				if len(cmdBuffer) > 0 {
-					logWithIP(r, "COMMAND> %s", string(cmdBuffer))
+					log.Printf("%s COMMAND> %s", r.RemoteAddr, string(cmdBuffer))
 					cmdBuffer = nil
 				}
 			case 127, '\b':
@@ -554,8 +330,8 @@ func argument(key string, defaults ...string) string {
 
 func main() {
 	port := argument("port")
-	path = argument("path", "/!terminal")
-	path = "/" + strings.Trim(path, "/")
+	mountPath := argument("path", "/!terminal")
+	mountPath = "/" + strings.Trim(mountPath, "/")
 	pass := argument("pass")
 
 	if port == "" {
@@ -566,14 +342,8 @@ func main() {
 	if pass == "" {
 		pass = randomHex(8) // 16 hex karakter
 	}
-	forwVal := randomHex(16) // 32 hex karakter
-
-	mu.Lock()
-	cfg = authConfig{
-		pass:    pass,
-		forwVal: forwVal,
-	}
-	mu.Unlock()
+	security := NewSecurity(mountPath, pass)
+	pass = security.pass
 
 	listener, mode, err := createListener(port)
 	if err != nil {
@@ -592,26 +362,31 @@ func main() {
 	}
 
 	fmt.Printf("[*] Listener aktif (%s): %s\n", mode, listener.Addr().String())
-	fmt.Printf("    Pass: %s\n", pass)
+	if pass == "" {
+		fmt.Println("    Login disabled: password must be at least 8 characters")
+	} else {
+		fmt.Printf("    Pass: %s\n", pass)
+	}
 
-	wsPath := path + "/ws"
-
-	http.HandleFunc(path+"/login", handleLogin)
-	http.HandleFunc(wsPath, handleWS)
-	http.HandleFunc(path+"/", func(w http.ResponseWriter, r *http.Request) {
-		logWithIP(r, "REQUEST> HTTP GET %s", r.URL.Path)
-
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate, private")
-		w.Header().Set("Pragma", "no-cache")
-
-		if !isAuthenticated(r) {
-			_, _ = w.Write([]byte(renderLoginHTML(path)))
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if security.handle(w, r) {
 			return
 		}
 
-		_, _ = w.Write([]byte(terminalHTML))
+		switch r.URL.Path {
+		case mountPath + "/root", mountPath + "/root/":
+			log.Printf("%s REQUEST> HTTP GET %s", r.RemoteAddr, r.URL.Path)
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate, private")
+			w.Header().Set("Pragma", "no-cache")
+			_, _ = w.Write([]byte(terminalHTML))
+		case mountPath + "/root/ws":
+			handleWS(w, r)
+		default:
+			http.NotFound(w, r)
+		}
 	})
 
-	log.Fatal(http.Serve(listener, nil))
+	log.Fatal(http.Serve(listener, mux))
 }
