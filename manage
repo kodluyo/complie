@@ -10,6 +10,7 @@ Kullanım:
   manage reload sock=<SOCKET_PATH>
   manage kill port=<PORT> [proto=all|tcp|udp]
   manage kill sock=<SOCKET_PATH> [--remove-sock]
+  manage create name=<SERVICE_NAME> cmd=<COMMAND> [ARGS...]
 
 Örnekler:
   manage info port=80
@@ -18,6 +19,7 @@ Kullanım:
   manage reload port=80
   manage reload sock=/app/.socket/example.sock
   manage kill sock=/app/.socket/example.sock --remove-sock
+  manage create name=explorer cmd=/app/complie/explorer port="${SYSTEM}"
 EOF
   exit 1
 }
@@ -178,7 +180,7 @@ cmd_reload() {
   fi
 
   for pid in $pids; do
-    echo "PID $pid için SIGHUP (reload) gönderiliyor..."
+    echo "PID $pid için SIGHUP (1) gönderiliyor..."
     if run_priv kill -HUP "$pid" 2>/dev/null; then
       echo "PID $pid: SIGHUP başarıyla gönderildi."
     else
@@ -239,12 +241,109 @@ cmd_kill() {
   fi
 }
 
-main() {
+systemd_escape_exec() {
+  local out=""
+  local part
+  for part in "$@"; do
+    part="${part//\\/\\\\}"
+    part="${part//\"/\\\"}"
+    if [[ "$part" =~ [[:space:]] || -z "$part" ]]; then
+      out+="\"$part\" "
+    else
+      out+="$part "
+    fi
+  done
+  echo "${out% }"
+}
+
+cmd_create() {
   if (( $# < 2 )); then
+    echo "Hata: 'create' için name=<servis_adi> ve cmd=<komut> parametreleri gereklidir." >&2
+    usage
+  fi
+
+  if ! command -v systemctl >/dev/null 2>&1; then
+    echo "Hata: 'systemctl' bulunamadı. Bu sistem systemd kullanmıyor olabilir." >&2
+    return 1
+  fi
+
+  local name_arg="$1"
+  local cmd_arg="$2"
+  shift 2
+
+  if [[ ! "$name_arg" =~ ^name=(.+)$ ]]; then
+    echo "Hata: Geçersiz name parametresi ('$name_arg'). Beklenen biçim: name=explorer" >&2
+    exit 1
+  fi
+
+  if [[ ! "$cmd_arg" =~ ^cmd=(.+)$ ]]; then
+    echo "Hata: Geçersiz cmd parametresi ('$cmd_arg'). Beklenen biçim: cmd=/app/complie/explorer" >&2
+    exit 1
+  fi
+
+  local raw_name="${BASH_REMATCH[1]}"
+  local first_cmd="${BASH_REMATCH[1]}"
+  local service_name="${raw_name%.service}"
+
+  if [[ -z "$service_name" || ! "$service_name" =~ ^[a-zA-Z0-9@._-]+$ ]]; then
+    echo "Hata: Geçersiz servis adı ('$raw_name')." >&2
+    return 1
+  fi
+
+  local exec_cmd
+  exec_cmd=$(systemd_escape_exec "$first_cmd" "$@")
+
+  local unit_path="/etc/systemd/system/${service_name}.service"
+  local unit_content
+  unit_content=$(cat <<EOF
+[Unit]
+Description=${service_name} service
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+ExecStart=${exec_cmd}
+ExecReload=/bin/kill -HUP \$MAINPID
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+)
+
+  echo "Servis dosyası oluşturuluyor: $unit_path"
+  printf '%s\n' "$unit_content" | run_priv tee "$unit_path" >/dev/null
+  run_priv chmod 0644 "$unit_path"
+
+  echo "systemd yapılandırması yenileniyor..."
+  run_priv systemctl daemon-reload
+
+  echo "Servis etkinleştiriliyor ve başlatılıyor: ${service_name}.service"
+  run_priv systemctl enable --now "${service_name}.service"
+  run_priv systemctl status "${service_name}.service" --no-pager || true
+}
+
+main() {
+  if (( $# < 1 )); then
     usage
   fi
 
   local subcommand="$1"
+
+  if [[ "$subcommand" == "create" ]]; then
+    shift
+    cmd_create "$@"
+    return $?
+  fi
+
+  if (( $# < 2 )); then
+    usage
+  fi
+
   local target_arg="$2"
   local target_desc=""
   local pids=""

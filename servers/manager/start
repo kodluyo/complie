@@ -1,38 +1,25 @@
-#!/bin/bash
-set -e
+#!/usr/bin/env bash
+set -euo pipefail
+
+MANAGE_BIN="/complie/manage"
 
 read -rsp "Parolayı girin [varsayılan: MASTER]: " PASS
 echo ""
 PASS="${PASS:-MASTER}"
 
-LOG_DIR="/app/.log"
-mkdir -p "$LOG_DIR"
+if [[ ! -x "$MANAGE_BIN" ]]; then
+  echo "Hata: '$MANAGE_BIN' bulunamadı veya çalıştırılabilir değil." >&2
+  exit 1
+fi
 
-cleanup() {
-  echo ""
-  echo "[.] Süreçler sonlandırılıyor..."
-  kill "$PID_EXPLORER" "$PID_TERMINAL" "$PID_MOTOR" "$PID_LOG_E" "$PID_LOG_T" "$PID_LOG_M" 2>/dev/null || true
-}
-trap cleanup EXIT INT TERM
+echo "[.] Servisler oluşturuluyor ve başlatılıyor..."
+"$MANAGE_BIN" create name=explorer cmd=/app/complie/explorer port=/app/.socket/explorer.sock "pass=${PASS}"
+"$MANAGE_BIN" create name=terminal cmd=/app/complie/terminal port=/app/.socket/terminal.sock "pass=${PASS}"
+"$MANAGE_BIN" create name=motor cmd=/app/complie/baraj port=1881 router=/complie/servers/manager/router.json
 
-# Servisleri paralel başlat ve loglarını dosyaya yaz
-sudo /app/complie/explorer port=/app/.socket/explorer.sock pass="$PASS" >"$LOG_DIR/explorer.log" 2>&1 &
-PID_EXPLORER=$!
-
-sudo /app/complie/terminal port=/app/.socket/terminal.sock pass="$PASS" >"$LOG_DIR/terminal.log" 2>&1 &
-PID_TERMINAL=$!
-
-sudo /app/complie/baraj port="1881" router="/complie/servers/manager/router.json" >"$LOG_DIR/motor.log" 2>&1 &
-PID_MOTOR=$!
-
-# Logları etiketli olarak paralel akıt
-tail -n +1 -F "$LOG_DIR/explorer.log" | sed -u 's/^/[EXPLORER] /' &
-PID_LOG_E=$!
-
-tail -n +1 -F "$LOG_DIR/terminal.log" | sed -u 's/^/[TERMINAL] /' &
-PID_LOG_T=$!
-
-tail -n +1 -F "$LOG_DIR/motor.log" | sed -u 's/^/[MOTOR]    /' &
-PID_LOG_M=$!
-
-wait "$PID_MOTOR"
+echo "[.] Canlı loglar izleniyor (Çıkmak için Ctrl+C)..."
+if command -v sudo >/dev/null 2>&1 && (( EUID != 0 )); then
+  exec sudo journalctl -u explorer.service -u terminal.service -u motor.service -f -n 20 -o cat
+else
+  exec journalctl -u explorer.service -u terminal.service -u motor.service -f -n 20 -o cat
+fi
