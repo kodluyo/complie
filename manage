@@ -275,14 +275,14 @@ cmd_create() {
     echo "Hata: Geçersiz name parametresi ('$name_arg'). Beklenen biçim: name=explorer" >&2
     exit 1
   fi
+  local raw_name="${BASH_REMATCH[1]}"
 
   if [[ ! "$cmd_arg" =~ ^cmd=(.+)$ ]]; then
     echo "Hata: Geçersiz cmd parametresi ('$cmd_arg'). Beklenen biçim: cmd=/app/complie/explorer" >&2
     exit 1
   fi
-
-  local raw_name="${BASH_REMATCH[1]}"
   local first_cmd="${BASH_REMATCH[1]}"
+
   local service_name="${raw_name%.service}"
 
   if [[ -z "$service_name" || ! "$service_name" =~ ^[a-zA-Z0-9@._-]+$ ]]; then
