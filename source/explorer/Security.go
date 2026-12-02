@@ -2,31 +2,28 @@ package main
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"html"
 	"log"
 	"net/http"
 	"strings"
-	"unicode/utf8"
+	"sync"
 )
 
 type Security struct {
-	path     string
-	pass     string
-	gate     string
-	disabled bool
+	mu      sync.Mutex
+	path    string
+	pass    string
+	gate    string
+	claimed bool
 }
 
 func NewSecurity(path, pass string) *Security {
-	disabled := utf8.RuneCountInString(pass) < 8
-	if disabled {
-		pass = ""
-	}
 	return &Security{
-		path:     path,
-		pass:     pass,
-		gate:     randomHex(64),
-		disabled: disabled,
+		path: path,
+		pass: pass,
+		gate: randomHex(64),
 	}
 }
 
@@ -47,10 +44,6 @@ func (s *Security) handle(w http.ResponseWriter, r *http.Request) bool {
 		return false
 	}
 
-	if s.disabled {
-		writeSecurityError(w, http.StatusForbidden, "Login disabled: password must be at least 8 characters")
-		return true
-	}
 	if !s.isAuthenticated(r) {
 		if isRootRoute || isMountRoute {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -70,23 +63,24 @@ func (s *Security) handle(w http.ResponseWriter, r *http.Request) bool {
 }
 
 func (s *Security) isAuthenticated(r *http.Request) bool {
-	if s.disabled {
+	cForw, err := r.Cookie("explorer_forw")
+	if err != nil {
 		return false
 	}
-	cAuth, err1 := r.Cookie("explorer_auth")
-	cForw, err2 := r.Cookie("explorer_forw")
-	if err1 != nil || err2 != nil {
+
+	s.mu.Lock()
+	claimed := s.claimed
+	gate := s.gate
+	s.mu.Unlock()
+
+	if !claimed {
 		return false
 	}
-	return cAuth.Value == s.pass && cForw.Value == s.gate
+	return subtle.ConstantTimeCompare([]byte(cForw.Value), []byte(gate)) == 1
 }
 
 func (s *Security) handleLogin(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	if s.disabled {
-		writeSecurityError(w, http.StatusForbidden, "Login disabled: password must be at least 8 characters")
-		return
-	}
 	if r.Method != http.MethodPost {
 		writeSecurityError(w, http.StatusMethodNotAllowed, "Method Not Allowed")
 		return
@@ -96,30 +90,39 @@ func (s *Security) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if strings.TrimSpace(r.FormValue("password")) != s.pass {
+	inputPass := strings.TrimSpace(r.FormValue("password"))
+
+	s.mu.Lock()
+	if s.claimed {
+		s.mu.Unlock()
+		log.Printf("%s AUTH> Login rejected: already claimed", r.RemoteAddr)
+		writeSecurityError(w, http.StatusForbidden, "Login closed: session already claimed")
+		return
+	}
+
+	if s.pass == "" || subtle.ConstantTimeCompare([]byte(inputPass), []byte(s.pass)) != 1 {
+		s.mu.Unlock()
 		log.Printf("%s AUTH> Failed login attempt", r.RemoteAddr)
 		writeSecurityError(w, http.StatusUnauthorized, "Unauthorized")
 		return
 	}
 
+	// İlk başarılı girişte kilitle ve parolayı bellekten temizle
+	s.claimed = true
+	s.pass = ""
+	gate := s.gate
+	s.mu.Unlock()
+
 	const oneYearSeconds = 365 * 24 * 60 * 60
 	http.SetCookie(w, &http.Cookie{
-		Name:     "explorer_auth",
-		Value:    s.pass,
-		Path:     "/",
-		MaxAge:   oneYearSeconds,
-		HttpOnly: true,
-		SameSite: http.SameSiteLaxMode,
-	})
-	http.SetCookie(w, &http.Cookie{
 		Name:     "explorer_forw",
-		Value:    s.gate,
+		Value:    gate,
 		Path:     "/",
 		MaxAge:   oneYearSeconds,
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
 	})
-	log.Printf("%s AUTH> Authenticated successfully", r.RemoteAddr)
+	log.Printf("%s AUTH> Authenticated and locked successfully", r.RemoteAddr)
 	http.Redirect(w, r, s.path+"/", http.StatusFound)
 }
 
