@@ -2,10 +2,8 @@ package main
 
 import (
 	"archive/zip"
-	"crypto/rand"
 	"embed"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,37 +24,13 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 )
 
-const (
-	maxRequestSize  = 64 << 20
-	maxFileSize     = 32 << 20
-	maxReadSize     = 32 << 20
-	maxArchiveSize  = 512 << 20
-	maxArchiveFiles = 10000
-)
-
-type authConfig struct {
-	pass    string
-	forwVal string
-}
-
 type server struct {
-	root       string
-	mountPath  string
-	readOnly   bool
-	extensions map[string]bool
-	user       string
-	password   string
-	showFolder bool
-	auth       authConfig
-	mu         sync.RWMutex
+	root string
+	path string
 }
-
-//go:embed public/index.html public/script.js public/style.css
-var publicFiles embed.FS
 
 type apiResponse struct {
 	Status string      `json:"status"`
@@ -71,97 +45,22 @@ type fileItem struct {
 	Thumbnail string      `json:"thumbnail,omitempty"`
 }
 
-func randomHex(byteLen int) string {
-	if byteLen < 1 {
-		byteLen = 1
-	}
-	b := make([]byte, byteLen)
-	if _, err := rand.Read(b); err != nil {
-		log.Fatalf("[X] rastgele deger uretilemedi: %v", err)
-	}
-	return strings.ToUpper(hex.EncodeToString(b))
-}
+const (
+	maxRequestSize  = 64 << 20
+	maxFileSize     = 32 << 20
+	maxReadSize     = 32 << 20
+	maxArchiveSize  = 512 << 20
+	maxArchiveFiles = 10000
+)
 
-func renderLoginHTML(basePath string) string {
-	loginAction := strings.TrimRight(basePath, "/") + "/login"
-	return `<!DOCTYPE html>
-<html>
-<head>
-  <meta charset="utf-8" />
-  <title>Auth Required</title>
-  <style>
-    html, body {
-      margin: 0;
-      padding: 0;
-      height: 100%;
-      width: 100%;
-      background: #0d0d0d;
-      color: #eee;
-      font-family: monospace;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-    }
-    .box {
-      width: 340px;
-      padding: 24px;
-      border: 1px solid #2b2b2b;
-      background: #151515;
-      border-radius: 6px;
-    }
-    input {
-      width: 100%;
-      padding: 10px;
-      margin: 8px 0;
-      border: 1px solid #333;
-      background: #222;
-      color: #fff;
-      border-radius: 5px;
-      text-align: center;
-      font-family: monospace;
-      box-sizing: border-box;
-    }
-    button {
-      width: 100%;
-      padding: 10px;
-      margin-top: 10px;
-      background: #2b2b2b;
-      color: white;
-      border: none;
-      border-radius: 5px;
-      font-family: monospace;
-      text-align: center;
-      cursor: pointer;
-    }
-    button:hover {
-      background: #3d3d3d;
-    }
-  </style>
-</head>
-<body>
-  <form class="box" method="POST" action="` + html.EscapeString(loginAction) + `">
-    <input type="password" name="password" placeholder="Password" autocomplete="off" required autofocus />
-    <button type="submit">ENTER</button>
-  </form>
-</body>
-</html>`
-}
+var (
+	security       *Security
+	errConflict    = errors.New("already exists")
+	errUnsupported = errors.New("unsupported operation")
+)
 
-func printUsage() {
-	fmt.Println("USAGE:")
-	fmt.Println("  port=(tcp or unixsocket) [path=/!explorer] [pass=RANDOM] [root=/]")
-	fmt.Println()
-	fmt.Println("OPTIONS:")
-	fmt.Println("  port=ADDR   Dinlenecek TCP adresi/portu veya Unix socket yolu (zorunlu)")
-	fmt.Println("              Ornek: port=8080, port=0.0.0.0:8080, port=/tmp/explorer.sock")
-	fmt.Println("  path=PATH   Uygulama mount yolu (varsayilan: /!explorer)")
-	fmt.Println("  pass=PASS   Giris parolasi (varsayilan: 16 karakterlik RANDOM hex)")
-	fmt.Println("  root=DIR    Dosya yoneticisi kok dizini (varsayilan: /)")
-	fmt.Println()
-	fmt.Println("EXAMPLES:")
-	fmt.Println("  ./app port=8080")
-	fmt.Println("  ./app port=/tmp/explorer.sock path=/!explorer pass=1234 root=/var/www")
-}
+//go:embed public/index.html public/script.js public/style.css
+var publicFiles embed.FS
 
 func main() {
 	port := argument("port", "none")
@@ -203,22 +102,15 @@ func main() {
 	if pass == "" {
 		pass = randomHex(8)
 	}
-	forwVal := randomHex(16)
 
+	security = NewSecurity(mountPath, pass)
 	s := &server{
-		root:       root,
-		mountPath:  mountPath,
-		readOnly:   strings.EqualFold(os.Getenv("FILE_MANAGER_READ_ONLY"), "true"),
-		extensions: parseExtensions(os.Getenv("FILE_MANAGER_EXTENSIONS")),
-		showFolder: strings.EqualFold(os.Getenv("FILE_MANAGER_SHOW_FOLDER_SIZE"), "true"),
-		auth: authConfig{
-			pass:    pass,
-			forwVal: forwVal,
-		},
+		root: root,
+		path: mountPath,
 	}
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("/", s.route)
+	mux.Handle("/", s)
 
 	httpServer := &http.Server{
 		Handler:           mux,
@@ -229,41 +121,33 @@ func main() {
 		MaxHeaderBytes:    1 << 20,
 	}
 
-	listener, err := listenAny(port)
+	listener, err := Listen(port)
 	if err != nil {
 		log.Fatalf("[X] Sunucu başlatılamadı (%s): %v", port, err)
 	}
 
 	log.Printf("[+] Sunucu başlatıldı: %s", listener.Addr().String())
-	log.Printf("    Path: %s", mountPath)
-	log.Printf("    Pass: %s", pass)
+	log.Printf("    Path: %s", s.path)
+	log.Printf("    pass: %s", pass)
 	if err := httpServer.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("[X] Sunucu hatası: %v", err)
 	}
 }
 
-// 0.0.0.0:80 veya /tmp/socket gibi adresleri dinler
-func listenAny(addr string) (net.Listener, error) {
-	if strings.Contains(addr, "/") {
-		// Eski socket dosyası varsa temizle
-		if err := os.Remove(addr); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return nil, err
-		}
-
-		ln, err := net.Listen("unix", addr)
-		if err != nil {
-			return nil, err
-		}
-
-		if err := os.Chmod(addr, 0660); err != nil {
-			_ = ln.Close()
-			return nil, err
-		}
-
-		return ln, nil
-	}
-
-	return net.Listen("tcp", addr)
+func printUsage() {
+	fmt.Println("USAGE:")
+	fmt.Println("  port=(tcp or unixsocket) [path=/!explorer] [pass=RANDOM] [root=/]")
+	fmt.Println()
+	fmt.Println("OPTIONS:")
+	fmt.Println("  port=ADDR   Dinlenecek TCP adresi/portu veya Unix socket yolu (zorunlu)")
+	fmt.Println("              Ornek: port=8080, port=0.0.0.0:8080, port=/tmp/explorer.sock")
+	fmt.Println("  path=PATH   Uygulama mount yolu (varsayilan: /!explorer)")
+	fmt.Println("  pass=PASS   Giris passsi (varsayilan: 16 karakterlik RANDOM hex)")
+	fmt.Println("  root=DIR    Dosya yoneticisi kok dizini (varsayilan: /)")
+	fmt.Println()
+	fmt.Println("EXAMPLES:")
+	fmt.Println("  ./app port=8080")
+	fmt.Println("  ./app port=/tmp/explorer.sock path=/!explorer pass=1234 root=/var/www")
 }
 
 func normalizeMountPath(value string) (string, error) {
@@ -283,192 +167,103 @@ func normalizeMountPath(value string) (string, error) {
 	return normalized, nil
 }
 
-func (s *server) isAuthenticated(r *http.Request) bool {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	cAuth, err1 := r.Cookie("explorer_auth")
-	cForw, err2 := r.Cookie("explorer_forw")
-	if err1 != nil || err2 != nil {
-		return false
-	}
-	return cAuth.Value == s.auth.pass && cForw.Value == s.auth.forwVal
-}
-
-func (s *server) handleLogin(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Cache-Control", "no-store")
-	if r.Method != http.MethodPost {
-		writeHTTPError(w, http.StatusMethodNotAllowed, "Method Not Allowed")
+// Handle
+// @ H.0
+func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// H.1 Auth
+	if security.handle(w, r) {
 		return
 	}
 
-	if err := r.ParseForm(); err != nil {
-		writeHTTPError(w, http.StatusBadRequest, "Bad Request")
-		return
-	}
+	requestPath := r.URL.Path
+	rootRoute := s.path + "/root"
 
-	s.mu.RLock()
-	expectedPass := s.auth.pass
-	forwVal := s.auth.forwVal
-	s.mu.RUnlock()
-
-	submittedPass := strings.TrimSpace(r.FormValue("password"))
-	if submittedPass != expectedPass {
-		log.Printf("%s AUTH> Failed login attempt", r.RemoteAddr)
-		writeHTTPError(w, http.StatusUnauthorized, "Unauthorized")
-		return
-	}
-
-	const oneYearSeconds = 365 * 24 * 60 * 60
-
-	http.SetCookie(w, &http.Cookie{
-		Name:     "explorer_auth",
-		Value:    expectedPass,
-		Path:     "/",
-		MaxAge:   oneYearSeconds,
-		HttpOnly: true,
-		SameSite: http.SameSiteLaxMode,
-	})
-	http.SetCookie(w, &http.Cookie{
-		Name:     "explorer_forw",
-		Value:    forwVal,
-		Path:     "/",
-		MaxAge:   oneYearSeconds,
-		HttpOnly: true,
-		SameSite: http.SameSiteLaxMode,
-	})
-
-	log.Printf("%s AUTH> Authenticated successfully", r.RemoteAddr)
-	http.Redirect(w, r, s.mountPath+"/", http.StatusFound)
-}
-
-func (s *server) route(w http.ResponseWriter, r *http.Request) {
-	loginRoute := s.mountPath + "/login"
-	if r.URL.Path == loginRoute {
-		s.handleLogin(w, r)
-		return
-	}
-
-	rootRoute := s.mountPath + "/root"
-	if r.URL.Path == rootRoute || strings.HasPrefix(r.URL.Path, rootRoute+"/") {
-		if !s.isAuthenticated(r) {
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate, private")
-			_, _ = w.Write([]byte(renderLoginHTML(s.mountPath)))
-			return
-		}
-		s.serveUI(w, r, rootRoute)
-		return
-	}
-
-	if r.URL.Path == s.mountPath || r.URL.Path == s.mountPath+"/" {
-		if !s.isAuthenticated(r) {
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate, private")
-			_, _ = w.Write([]byte(renderLoginHTML(s.mountPath)))
-			return
-		}
-		if r.URL.Path == s.mountPath+"/" && r.URL.RawQuery == "" {
-			http.Redirect(w, r, rootRoute, http.StatusFound)
-			return
-		}
-		s.handle(w, r)
-		return
-	}
-
-	if r.URL.Path == s.mountPath+"/script.js" {
-		if !s.isAuthenticated(r) {
-			writeHTTPError(w, http.StatusUnauthorized, "Unauthorized")
-			return
-		}
-		s.serveAsset(w, r, "public/script.js", "text/javascript; charset=utf-8")
-		return
-	}
-	if r.URL.Path == s.mountPath+"/style.css" {
-		if !s.isAuthenticated(r) {
-			writeHTTPError(w, http.StatusUnauthorized, "Unauthorized")
-			return
-		}
-		s.serveAsset(w, r, "public/style.css", "text/css; charset=utf-8")
-		return
-	}
-	writeHTTPError(w, http.StatusNotFound, "404 page not found")
-}
-
-func (s *server) serveUI(w http.ResponseWriter, r *http.Request, rootRoute string) {
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		w.Header().Set("Allow", "GET, HEAD")
-		writeHTTPError(w, http.StatusMethodNotAllowed, "Method not allowed")
-		return
-	}
-	virtual := strings.TrimPrefix(r.URL.Path, rootRoute)
-	target, err := s.resolve(virtual, false)
-	if err != nil {
+	isRootRoute := requestPath == rootRoute || strings.HasPrefix(requestPath, rootRoute+"/")
+	isMountRoute := requestPath == s.path || requestPath == s.path+"/"
+	isScript := requestPath == s.path+"/script.js"
+	isStyle := requestPath == s.path+"/style.css"
+	if !isRootRoute && !isMountRoute && !isScript && !isStyle {
 		writeHTTPError(w, http.StatusNotFound, "404 page not found")
 		return
 	}
-	virtual = s.virtualPath(target)
 
-	content, err := publicFiles.ReadFile("public/index.html")
-	if err != nil {
-		writeHTTPError(w, http.StatusInternalServerError, "Explorer page unavailable")
-		return
-	}
-	apiPath, err := json.Marshal(s.mountPath)
-	if err != nil {
-		writeHTTPError(w, http.StatusInternalServerError, "Explorer page unavailable")
-		return
-	}
-	initialPath, err := json.Marshal(virtual)
-	if err != nil {
-		writeHTTPError(w, http.StatusInternalServerError, "Explorer page unavailable")
-		return
-	}
-	page := strings.ReplaceAll(string(content), `"__API_PATH__"`, string(apiPath))
-	page = strings.ReplaceAll(page, `"__INITIAL_PATH__"`, string(initialPath))
-	page = strings.ReplaceAll(page, "__SCRIPT_URL__", html.EscapeString(s.mountPath+"/script.js"))
-	page = strings.ReplaceAll(page, "__STYLE_URL__", html.EscapeString(s.mountPath+"/style.css"))
-
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.WriteHeader(http.StatusOK)
-	if r.Method == http.MethodGet {
-		if _, err := io.WriteString(w, page); err != nil {
-			log.Printf("Explorer page response failed: %v", err)
+	// H.2 Index.html
+	if isRootRoute {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			writeHTTPError(w, http.StatusMethodNotAllowed, "Method not allowed")
+			return
 		}
-	}
-}
-
-func (s *server) serveAsset(w http.ResponseWriter, r *http.Request, name, contentType string) {
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		w.Header().Set("Allow", "GET, HEAD")
-		writeHTTPError(w, http.StatusMethodNotAllowed, "Method not allowed")
-		return
-	}
-	content, err := publicFiles.ReadFile(name)
-	if err != nil {
-		writeHTTPError(w, http.StatusInternalServerError, "Explorer asset unavailable")
-		return
-	}
-	w.Header().Set("Content-Type", contentType)
-	w.WriteHeader(http.StatusOK)
-	if r.Method == http.MethodGet {
-		if _, err := w.Write(content); err != nil {
-			log.Printf("Explorer asset response failed: %v", err)
+		virtual := strings.TrimPrefix(requestPath, rootRoute)
+		target, err := s.resolve(virtual, false)
+		if err != nil {
+			writeHTTPError(w, http.StatusNotFound, "404 page not found")
+			return
 		}
-	}
-}
+		virtual = s.virtualPath(target)
 
-func (s *server) handle(w http.ResponseWriter, r *http.Request) {
+		content, err := publicFiles.ReadFile("public/index.html")
+		if err != nil {
+			writeHTTPError(w, http.StatusInternalServerError, "Explorer page unavailable")
+			return
+		}
+		apiPath, err := json.Marshal(s.path)
+		if err != nil {
+			writeHTTPError(w, http.StatusInternalServerError, "Explorer page unavailable")
+			return
+		}
+		initialPath, err := json.Marshal(virtual)
+		if err != nil {
+			writeHTTPError(w, http.StatusInternalServerError, "Explorer page unavailable")
+			return
+		}
+		page := strings.ReplaceAll(string(content), `"__API_PATH__"`, string(apiPath))
+		page = strings.ReplaceAll(page, `"__INITIAL_PATH__"`, string(initialPath))
+		page = strings.ReplaceAll(page, "__SCRIPT_URL__", html.EscapeString(s.path+"/script.js"))
+		page = strings.ReplaceAll(page, "__STYLE_URL__", html.EscapeString(s.path+"/style.css"))
+
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		if r.Method == http.MethodGet {
+			if _, err := io.WriteString(w, page); err != nil {
+				log.Printf("Explorer page response failed: %v", err)
+			}
+		}
+		return
+	}
+
+	// H.3 Script & Style
+	if isScript || isStyle {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			writeHTTPError(w, http.StatusMethodNotAllowed, "Method not allowed")
+			return
+		}
+		name, contentType := "public/script.js", "text/javascript; charset=utf-8"
+		if isStyle {
+			name, contentType = "public/style.css", "text/css; charset=utf-8"
+		}
+		content, err := publicFiles.ReadFile(name)
+		if err != nil {
+			writeHTTPError(w, http.StatusInternalServerError, "Explorer asset unavailable")
+			return
+		}
+		w.Header().Set("Content-Type", contentType)
+		w.WriteHeader(http.StatusOK)
+		if r.Method == http.MethodGet {
+			if _, err := w.Write(content); err != nil {
+				log.Printf("Explorer asset response failed: %v", err)
+			}
+		}
+		return
+	}
+
+	// H.4 Command
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", "same-origin")
 	w.Header().Set("X-Frame-Options", "DENY")
-	log.Printf("%s %s %s", r.Method, r.RemoteAddr, r.URL.Path)
-
-	if !s.isAuthenticated(r) {
-		writeError(w, http.StatusUnauthorized, "Unauthorized")
-		return
-	}
+	log.Printf("%s %s %s", r.Method, r.RemoteAddr, requestPath)
 
 	if r.Method == http.MethodPost && !sameOrigin(r) {
 		writeHTTPError(w, http.StatusForbidden, "Cross-origin request rejected")
@@ -526,10 +321,6 @@ func (s *server) handleCommand(w http.ResponseWriter, r *http.Request, values ur
 		writeError(w, http.StatusMethodNotAllowed, "POST required")
 		return
 	}
-	if needsPost[command] && s.readOnly {
-		writeError(w, http.StatusForbidden, "File manager is read-only")
-		return
-	}
 	if err := s.execute(w, r, command, params, values); err != nil {
 		status := http.StatusBadRequest
 		if errors.Is(err, os.ErrNotExist) {
@@ -544,11 +335,6 @@ func (s *server) handleCommand(w http.ResponseWriter, r *http.Request, values ur
 		writeError(w, status, err.Error())
 	}
 }
-
-var (
-	errConflict    = errors.New("already exists")
-	errUnsupported = errors.New("unsupported operation")
-)
 
 func (s *server) execute(w http.ResponseWriter, r *http.Request, command string, params []string, values url.Values) error {
 	param := func(i int) (string, error) {
@@ -625,9 +411,6 @@ func (s *server) execute(w http.ResponseWriter, r *http.Request, command string,
 		if err != nil {
 			return err
 		}
-		if !s.allowed(file) {
-			return errors.New("file extension is not allowed")
-		}
 		f, err := os.OpenFile(file, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
 		if err != nil {
 			return err
@@ -680,9 +463,6 @@ func (s *server) execute(w http.ResponseWriter, r *http.Request, command string,
 		if err != nil {
 			return err
 		}
-		if !s.allowed(target) {
-			return errors.New("file extension is not allowed")
-		}
 		if err = s.move(source, target, command == "mv-f"); err != nil {
 			return err
 		}
@@ -695,9 +475,6 @@ func (s *server) execute(w http.ResponseWriter, r *http.Request, command string,
 		target, err := resolve(1, true)
 		if err != nil {
 			return err
-		}
-		if !s.allowed(target) {
-			return errors.New("file extension is not allowed")
 		}
 		if err = s.copy(source, target, command == "cp-f"); err != nil {
 			return err
@@ -802,9 +579,6 @@ func (s *server) execute(w http.ResponseWriter, r *http.Request, command string,
 		if err != nil {
 			return err
 		}
-		if !s.allowed(file) {
-			return errors.New("file extension is not allowed")
-		}
 		content, err := base64.StdEncoding.DecodeString(strings.ReplaceAll(values.Get("content"), " ", "+"))
 		if err != nil {
 			return errors.New("invalid file content encoding")
@@ -890,13 +664,6 @@ func (s *server) virtualPath(full string) string {
 	return "/" + filepath.ToSlash(rel)
 }
 
-func (s *server) allowed(file string) bool {
-	if len(s.extensions) == 0 {
-		return true
-	}
-	return s.extensions[strings.ToLower(filepath.Ext(file))]
-}
-
 func (s *server) listDirectory(dir string) (map[string]interface{}, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -916,12 +683,6 @@ func (s *server) listDirectory(dir string) (map[string]interface{}, error) {
 		}
 		if info.IsDir() {
 			item.Size = ""
-			if s.showFolder {
-				item.Size, err = s.pathSize(filepath.Join(dir, entry.Name()))
-				if err != nil {
-					return nil, err
-				}
-			}
 			folders = append(folders, item)
 		} else if info.Mode().IsRegular() {
 			item.Size = info.Size()
@@ -1250,9 +1011,6 @@ func (s *server) upload(r *http.Request, target string, replace bool) ([]string,
 			if err != nil {
 				return nil, err
 			}
-			if !s.allowed(dst) {
-				return nil, errors.New("file extension is not allowed")
-			}
 			if !replace {
 				dst, err = uniquePath(dst)
 				if err != nil {
@@ -1343,23 +1101,6 @@ func decodeParameters(raw string) ([]string, error) {
 	return decoded, nil
 }
 
-func parseExtensions(raw string) map[string]bool {
-	if strings.TrimSpace(raw) == "" || strings.TrimSpace(raw) == "*" {
-		return nil
-	}
-	result := make(map[string]bool)
-	for _, ext := range strings.Split(raw, ",") {
-		ext = strings.TrimSpace(strings.ToLower(ext))
-		if ext != "" {
-			if !strings.HasPrefix(ext, ".") {
-				ext = "." + ext
-			}
-			result[ext] = true
-		}
-	}
-	return result
-}
-
 func uniquePath(file string) (string, error) {
 	if _, err := os.Lstat(file); errors.Is(err, os.ErrNotExist) {
 		return file, nil
@@ -1394,14 +1135,6 @@ func sameOrigin(r *http.Request) bool {
 	return strings.EqualFold(parsed.Host, r.Host)
 }
 
-func isLoopbackHost(host string) bool {
-	if strings.EqualFold(host, "localhost") {
-		return true
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
-}
-
 func inodeValue(info os.FileInfo) string {
 	return strconv.FormatInt(info.ModTime().UnixNano(), 10)
 }
@@ -1422,13 +1155,6 @@ func formatSize(size int64) string {
 	return fmt.Sprintf("%.2f %s", value, units[i])
 }
 
-func env(key, fallback string) string {
-	if value := os.Getenv(key); value != "" {
-		return value
-	}
-	return fallback
-}
-
 func writeJSON(w http.ResponseWriter, status int, value interface{}) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
@@ -1445,6 +1171,28 @@ func writeHTTPError(w http.ResponseWriter, status int, message string) {
 	http.Error(w, message+"\nExplorer", status)
 }
 
+//+ Library
+
+func Listen(addr string) (net.Listener, error) {
+	if strings.Contains(addr, "/") {
+		if err := os.Remove(addr); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+
+		listener, err := net.Listen("unix", addr)
+		if err != nil {
+			return nil, err
+		}
+		if err := os.Chmod(addr, 0660); err != nil {
+			_ = listener.Close()
+			return nil, err
+		}
+		return listener, nil
+	}
+
+	return net.Listen("tcp", addr)
+}
+
 func argument(key string, defaults ...string) string {
 	response := ""
 	for _, arg := range os.Args {
@@ -1458,11 +1206,4 @@ func argument(key string, defaults ...string) string {
 		return defaults[0]
 	}
 	return ""
-}
-
-func write(values ...interface{}) {
-	originalFlags := log.Flags()
-	log.SetFlags(0)
-	log.Println(values...)
-	log.SetFlags(originalFlags)
 }
