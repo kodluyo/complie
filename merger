@@ -1,0 +1,126 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+print_usage() {
+  cat <<'EOF'
+USAGE:
+  merger path=<kaynak_dizin> [ext="js,ts" | *] [goal=<hedef_dosya>] [head="<on_ek> 0"]
+
+PARAMETERS:
+  path   Kaynak klasor yolu (zorunlu)
+  ext    Virgulle ayrilmis dosya uzantilari (or. "js,ts") veya "*" (varsayilan: *)
+  goal   Cikti dosyasinin yolu/adi (varsayilan: merged)
+  head   Her dosyanin basina eklenecek baslik sablonu; sondaki "0" dosya yoluyla degistirilir
+
+EXAMPLE:
+  merger path=/app/source ext="js,ts" goal=/app/build.js head="//# 0"
+EOF
+}
+
+strip_quotes() {
+  local val="$1"
+  if [[ "$val" == \"*\" && "$val" == *\" ]]; then
+    val="${val:1:${#val}-2}"
+  elif [[ "$val" == \'*\' && "$val" == *\' ]]; then
+    val="${val:1:${#val}-2}"
+  fi
+  printf '%s' "$val"
+}
+
+src_path=""
+ext_param="*"
+goal_param="merged"
+head_param=""
+
+for arg in "$@"; do
+  case "$arg" in
+    path=*)
+      src_path="$(strip_quotes "${arg#path=}")"
+      ;;
+    ext=*)
+      ext_param="$(strip_quotes "${arg#ext=}")"
+      ;;
+    goal=*)
+      goal_param="$(strip_quotes "${arg#goal=}")"
+      ;;
+    head=*)
+      head_param="$(strip_quotes "${arg#head=}")"
+      ;;
+  esac
+done
+
+if [[ -z "$src_path" ]]; then
+  print_usage
+  exit 1
+fi
+
+if [[ ! -d "$src_path" ]]; then
+  echo "Hata: Kaynak dizin bulunamadi veya klasor degil: $src_path" >&2
+  exit 1
+fi
+
+# Sondaki egik cizgileri temizle (kok dizin "/" haric)
+if [[ "$src_path" != "/" ]]; then
+  while [[ "$src_path" == */ ]]; do
+    src_path="${src_path%/}"
+  done
+fi
+
+goal_dir="$(dirname "$goal_param")"
+mkdir -p "$goal_dir"
+
+# Hedef dosyanin mutlak yolunu bul (kendi kendini okumayi engellemek icin)
+goal_abs_dir="$(cd "$goal_dir" && pwd)"
+goal_abs_path="$goal_abs_dir/$(basename "$goal_param")"
+
+src_abs_dir="$(cd "$src_path" && pwd)"
+
+# Hedef dosyayi bosaltarak olustur
+: > "$goal_param"
+
+# Uzanti filtresi olustur
+find_expr=()
+if [[ -n "$ext_param" && "$ext_param" != "*" ]]; then
+  IFS=',' read -r -a ext_list <<< "$ext_param"
+  predicates=()
+  for raw_ext in "${ext_list[@]}"; do
+    clean_ext="${raw_ext#.}"
+    clean_ext="$(printf '%s' "$clean_ext" | xargs)"
+    if [[ -n "$clean_ext" ]]; then
+      if [[ ${#predicates[@]} -gt 0 ]]; then
+        predicates+=( "-o" )
+      fi
+      predicates+=( "-name" "*.${clean_ext}" )
+    fi
+  done
+  if [[ ${#predicates[@]} -gt 0 ]]; then
+    find_expr=( "(" "${predicates[@]}" ")" )
+  fi
+fi
+
+while IFS= read -r -d '' file; do
+  file_abs_dir="$(cd "$(dirname "$file")" && pwd)"
+  file_abs_path="$file_abs_dir/$(basename "$file")"
+
+  if [[ "$file_abs_path" == "$goal_abs_path" ]]; then
+    continue
+  fi
+
+  if [[ "$src_path" == "/" ]]; then
+    rel_path="${file#/}"
+  else
+    rel_path="${file#"$src_path"/}"
+  fi
+
+  if [[ -n "$head_param" ]]; then
+    if [[ "$head_param" == *0 ]]; then
+      header_line="${head_param%0}${rel_path}"
+    else
+      header_line="${head_param} ${rel_path}"
+    fi
+    printf '%s\n' "$header_line" >> "$goal_param"
+  fi
+
+  cat "$file" >> "$goal_param"
+  printf '\n' >> "$goal_param"
+done < <(find "$src_path" -type f "${find_expr[@]}" -print0 | LC_ALL=C sort -z)
