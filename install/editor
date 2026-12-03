@@ -1,0 +1,4 @@
+#!/bin/bash
+sh /complie/lib/message.sh light "EDITOR"
+cd /complie/source/editor
+sudo /complie/build

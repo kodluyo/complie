@@ -4,4 +4,5 @@ if [ ! -e /app/go ]; then
 fi
 sudo /complie/install/baraj
 sudo /complie/install/explorer
+sudo /complie/install/editor
 sudo /complie/install/terminal
