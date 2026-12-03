@@ -15,7 +15,6 @@ import (
 	"io"
 	"log"
 	"mime"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -25,6 +24,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	. "github.com/kodluyo/sec"
 )
 
 type server struct {
@@ -54,7 +54,7 @@ const (
 )
 
 var (
-	security       *Security
+	security       *Gate
 	errConflict    = errors.New("already exists")
 	errUnsupported = errors.New("unsupported operation")
 )
@@ -63,10 +63,10 @@ var (
 var publicFiles embed.FS
 
 func main() {
-	port := argument("port", "none")
-	root := argument("root", "/")
-	rawPath := argument("path", "/!explorer/")
-	pass := argument("pass")
+	port := Argument("port", "none")
+	root := Argument("root", "/")
+	rawPath := Argument("path", "/!explorer/")
+	pass := Argument("pass")
 
 	if port == "" || port == "none" {
 		printUsage()
@@ -100,10 +100,10 @@ func main() {
 	}
 
 	if pass == "" {
-		pass = randomHex(8)
+		pass = RandomHex(8)
 	}
 
-	security = NewSecurity(mountPath, pass)
+	security = NewGate(mountPath, pass)
 	s := &server{
 		root: root,
 		path: mountPath,
@@ -171,7 +171,7 @@ func normalizeMountPath(value string) (string, error) {
 // @ H.0
 func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// H.1 Auth
-	if security.handle(w, r) {
+	if security.Check(w, r) {
 		return
 	}
 
@@ -1169,41 +1169,4 @@ func writeError(w http.ResponseWriter, status int, message string) {
 
 func writeHTTPError(w http.ResponseWriter, status int, message string) {
 	http.Error(w, message+"\nExplorer", status)
-}
-
-//+ Library
-
-func Listen(addr string) (net.Listener, error) {
-	if strings.Contains(addr, "/") {
-		if err := os.Remove(addr); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return nil, err
-		}
-
-		listener, err := net.Listen("unix", addr)
-		if err != nil {
-			return nil, err
-		}
-		if err := os.Chmod(addr, 0660); err != nil {
-			_ = listener.Close()
-			return nil, err
-		}
-		return listener, nil
-	}
-
-	return net.Listen("tcp", addr)
-}
-
-func argument(key string, defaults ...string) string {
-	response := ""
-	for _, arg := range os.Args {
-		if strings.HasPrefix(arg, key+"=") {
-			response = strings.SplitN(arg, "=", 2)[1]
-			response = strings.Trim(response, "\"")
-			return response
-		}
-	}
-	if len(defaults) > 0 {
-		return defaults[0]
-	}
-	return ""
 }
