@@ -4,19 +4,17 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
-	"net"
 	"net/http"
 	"os"
 	"os/exec"
-	"os/signal"
-	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/creack/pty"
 	"github.com/gorilla/websocket"
+	. "github.com/kodluyo/sec"
+	"github.com/kodluyo/sec/gate"
 )
 
 type ResizeMessage struct {
@@ -30,20 +28,6 @@ var upgrader = websocket.Upgrader{}
 func printUsage() {
 	fmt.Println("USAGE:")
 	fmt.Println("port=(listener port or unixsocket) [pass=PAROLA] [path=/!terminal] [name=root]")
-}
-
-func isUnixSocketAddr(target string) bool {
-	return strings.HasPrefix(target, "/") || strings.HasPrefix(target, "./") || strings.HasSuffix(target, ".sock")
-}
-
-func normalizeAddr(target string) (network string, addr string) {
-	if isUnixSocketAddr(target) {
-		return "unix", target
-	}
-	if !strings.Contains(target, ":") {
-		return "tcp", ":" + target
-	}
-	return "tcp", target
 }
 
 const terminalHTML = `<!DOCTYPE html>
@@ -123,7 +107,7 @@ const terminalHTML = `<!DOCTYPE html>
 
       socket.onclose = () => {
         term.write("┌────────────────────────────────────────────────┐\r\n");
-        term.write("│ !!!     Disconnected from terminal. Retry   !!! │\r\n");
+        term.write("│ !!!   Disconnected from terminal. Retry.   !!! │\r\n");
         term.write("└────────────────────────────────────────────────┘\r\n");
         setTimeout(init, 2000);
       };
@@ -286,33 +270,6 @@ func handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func createListener(target string) (net.Listener, string, error) {
-	network, addr := normalizeAddr(target)
-	if network == "unix" {
-		dir := filepath.Dir(addr)
-		if dir != "." && dir != "" {
-			if err := os.MkdirAll(dir, 0755); err != nil {
-				return nil, "", fmt.Errorf("socket dizini olusturulamadi: %w", err)
-			}
-		}
-		if err := os.Remove(addr); err != nil && !os.IsNotExist(err) {
-			return nil, "", fmt.Errorf("eski socket dosyasi silinemedi: %w", err)
-		}
-		ln, err := net.Listen("unix", addr)
-		if err != nil {
-			return nil, "", err
-		}
-		_ = os.Chmod(addr, 0666)
-		return ln, "unix", nil
-	}
-
-	ln, err := net.Listen("tcp", addr)
-	if err != nil {
-		return nil, "", err
-	}
-	return ln, "tcp", nil
-}
-
 func argument(key string, defaults ...string) string {
 	prefix := key + "="
 	for _, arg := range os.Args[1:] {
@@ -339,38 +296,18 @@ func main() {
 		return
 	}
 
-	if pass == "" {
-		pass = randomHex(8) // 16 hex karakter
-	}
-	security := NewSecurity(mountPath, pass)
-	pass = security.pass
+	security := gate.NewGate(mountPath, pass)
 
-	listener, mode, err := createListener(port)
+	listener, err := Listen(port)
 	if err != nil {
 		log.Fatalf("[X] listener error (%s): %v", port, err)
 	}
 
-	if mode == "unix" {
-		sigChan := make(chan os.Signal, 1)
-		signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
-		go func() {
-			<-sigChan
-			_ = listener.Close()
-			_ = os.Remove(port)
-			os.Exit(0)
-		}()
-	}
-
-	fmt.Printf("[*] Listener aktif (%s): %s\n", mode, listener.Addr().String())
-	if pass == "" {
-		fmt.Println("    Login disabled: password must be at least 8 characters")
-	} else {
-		fmt.Printf("    Pass: %s\n", pass)
-	}
-
+	Write("[*] Listener aktif ", listener.Addr().String())
+	
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		if security.handle(w, r) {
+		if security.Check(w, r) {
 			return
 		}
 
