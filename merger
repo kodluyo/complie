@@ -4,16 +4,16 @@ set -euo pipefail
 print_usage() {
   cat <<'EOF'
 USAGE:
-  merger path=<kaynak_dizin> [ext="js,ts" | *] [goal=<hedef_dosya>] [head="<on_ek> 0"]
+  merger path=<kaynak_dizin> [ext="js,ts" | *] [goal=<hedef_dosya>] [head="<on_ek> 0 <son_ek>"]
 
 PARAMETERS:
   path   Kaynak klasor yolu (zorunlu)
   ext    Virgulle ayrilmis dosya uzantilari (or. "js,ts") veya "*" (varsayilan: *)
   goal   Cikti dosyasinin yolu/adi (varsayilan: merged)
-  head   Her dosyanin basina eklenecek baslik sablonu; sondaki "0" dosya yoluyla degistirilir
+  head   Her dosyanin basina eklenecek baslik sablonu; "0" gecen yerler dosya yoluyla degistirilir
 
 EXAMPLE:
-  merger path=/app/source ext="js,ts" goal=/app/build.js head="//# 0"
+  merger path=/app/source ext="js,ts" goal=/app/build.js head="//- 0 -//"
 EOF
 }
 
@@ -73,8 +73,6 @@ mkdir -p "$goal_dir"
 goal_abs_dir="$(cd "$goal_dir" && pwd)"
 goal_abs_path="$goal_abs_dir/$(basename "$goal_param")"
 
-src_abs_dir="$(cd "$src_path" && pwd)"
-
 # Hedef dosyayi bosaltarak olustur
 : > "$goal_param"
 
@@ -113,8 +111,8 @@ while IFS= read -r -d '' file; do
   fi
 
   if [[ -n "$head_param" ]]; then
-    if [[ "$head_param" == *0 ]]; then
-      header_line="${head_param%0}${rel_path}"
+    if [[ "$head_param" == *0* ]]; then
+      header_line="${head_param//0/$rel_path}"
     else
       header_line="${head_param} ${rel_path}"
     fi
