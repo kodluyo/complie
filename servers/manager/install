@@ -1,5 +1,5 @@
 #!/bin/bash
-if [ ! -e /app/go ]; then
+if [ ! -e /complie/go ]; then
     sudo /complie/install/golang
 fi
 sudo /complie/install/baraj
