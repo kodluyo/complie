@@ -25,6 +25,7 @@ import (
 	"strings"
 	"time"
 	. "github.com/kodluyo/sec"
+        "github.com/kodluyo/sec/gate"
 )
 
 type server struct {
@@ -54,7 +55,7 @@ const (
 )
 
 var (
-	security       *Gate
+	security       *gate.Gate
 	errConflict    = errors.New("already exists")
 	errUnsupported = errors.New("unsupported operation")
 )
@@ -103,7 +104,7 @@ func main() {
 		pass = RandomHex(8)
 	}
 
-	security = NewGate(mountPath, pass)
+	security = gate.NewGate(mountPath, pass)
 	s := &server{
 		root: root,
 		path: mountPath,
