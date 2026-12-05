@@ -769,86 +769,6 @@ class BaserClass {
 }
 
 const Baser = new BaserClass();
-//@ 0.Base/Baser.test.js @//
-
-
-// --- TEST ORTAMI VE KONTROLÜ ---
-
-Baser.test = function(){
-
-    console.log("=== Baser.when TESTLERİ BAŞLIYOR ==\n");
-
-    // Test verisini ve tetiklenen olayları takip etmek için bir liste
-    const triggeredEvents = [];
-
-    // 1. Baser.when tanımlaması
-    Baser.when("test", {
-        New: (val, path) => {
-            triggeredEvents.push("New");
-            console.log(`[TEST EVENT] (New): İlk değer atandı/mevcut (Yol: ${path})`);
-        },
-        Set: (val, old, path) => {
-            triggeredEvents.push("Set");
-            console.log(`[TEST EVENT] (Set): Değer güncellendi (Yol: ${path})`);
-        },
-        List: (item) => {
-            triggeredEvents.push("List");
-            console.log(`[TEST EVENT] (List): Çocuk eleman okundu`);
-        },
-        Insert: (val, path) => {
-            triggeredEvents.push("Insert");
-            console.log(`[TEST EVENT] (Insert): İçine yeni eleman eklendi (Yol: ${path})`);
-        },
-        Del: (old, path) => {
-            triggeredEvents.push("Del");
-            console.log(`[TEST EVENT] (Del): Veri silindi (Yol: ${path})`);
-        },
-        Clear: (path) => {
-            triggeredEvents.push("Clear");
-            console.log(`[TEST EVENT] (Clear): Veri tamamen temizlendi (Yol: ${path})`);
-        }
-    });
-
-    console.log("\n--- TEST İŞLEMLERİ BAŞLATILIYOR ---");
-
-    // İşlemleri sırayla tetikleyelim
-    Baser.set("test", { id: 1, name: "Baser Test Nesnesi" });
-    Baser.set("test.name", "Güncellenmiş İsim");
-    Baser.set("test.newField", "Yeni Alan Değeri");
-    Baser.del("test");
-
-    console.log("\n--- 2 SANİYE SONRA TEST SONUÇLARI KONTROL EDİLİYOR ---");
-
-    // 2 saniye sonra kontrol et
-    setTimeout(() => {
-        console.log("\n========================================");
-        console.log("          OTOMATİK TEST RAPORU          ");
-        console.log("========================================");
-
-        // Beklenen temel olaylar
-        const expectedEvents = ["New", "Set", "Set", "Insert", "Del", "Clear"];
-        
-        // Hangi olayların tetiklendiğini kontrol edelim
-        const hasNew = triggeredEvents.includes("New");
-        const hasSet = triggeredEvents.includes("Set");
-        const hasInsert = triggeredEvents.includes("Insert");
-        const hasDel = triggeredEvents.includes("Del");
-        const hasClear = triggeredEvents.includes("Clear");
-
-        console.log(`- New tetiklendi mi?   -> ${hasNew ? "✅ DOĞRU (Çalıştı)" : "❌ HATA (Çalışmadı)"}`);
-        console.log(`- Set tetiklendi mi?   -> ${hasSet ? "✅ DOĞRU (Çalıştı)" : "❌ HATA (Çalışmadı)"}`);
-        console.log(`- Insert tetiklendi mi? -> ${hasInsert ? "✅ DOĞRU (Çalıştı)" : "❌ HATA (Çalışmadı)"}`);
-        console.log(`- Del tetiklendi mi?   -> ${hasDel ? "✅ DOĞRU (Çalıştı)" : "❌ HATA (Çalışmadı)"}`);
-        console.log(`- Clear tetiklendi mi? -> ${hasClear ? "✅ DOĞRU (Çalıştı)" : "❌ HATA (Çalışmadı)"}`);
-
-        console.log("----------------------------------------");
-        if (hasNew && hasSet && hasInsert && hasDel && hasClear) {
-            console.log("🎉 TÜM WHEN İŞLEÇLERİ BAŞARIYLA DOĞRU ÇALIŞTI!");
-        } else {
-            console.log("⚠️ BAZI İŞLEÇLER BEKLENDİĞİ GİBİ ÇALIŞMADI.");
-        }
-    }, 2000);
-}
 //@ 0.Base/Elementer.js @//
 //@ $
 window.$  = window.$ || ((e,s=document)=>s.querySelector(e))
@@ -1094,18 +1014,6 @@ Object.defineProperty(Window.prototype, "isNotMobile", {
     return window.innerWidth > 540;
   }
 });
-
-
-
-
-
-
-
-
-
-
-
-
 //@ 0.Base/Emitter.js @//
 /*
  
@@ -1523,11 +1431,6 @@ Renderer._onCommand = []
 Renderer.onCommand = function(fn){
     Renderer._onCommand.push(fn)
 }
-
-
-
-
-
 //@ 0.Base/RendererExtender.js @//
 //@ Extender
 
@@ -1799,11 +1702,20 @@ Renderer.onAttribute(function(node, attr, name) {
     }
     return code;
 });
+//@ 1.Views/Api.js @//
+function applicationRootPath() {
+  const configuredPath = window.DBManagerRootPath;
+  if (typeof configuredPath === "string" && configuredPath) {
+    return configuredPath.replace(/\/+$/, "");
+  }
 
+  const currentPath = window.location.pathname
+    .replace(/\/index\.html$/i, "")
+    .replace(/\/+$/, "");
+  return /\/root$/i.test(currentPath) ? currentPath : "/root";
+}
 
-
-//@ 1.Views/API.js @//
-const API_BASE = "/root/api/db";
+const API_BASE = applicationRootPath() + "/api/db";
 
 function apiUrl(path, params = {}) {
   const query = new URLSearchParams(params);
@@ -2173,6 +2085,8 @@ Modal.ImportTables = function(){
     }
   };
 };
+
+window.Modal = Modal;
 
 //@ 1.Views/Icon.js @//
 ;
@@ -2596,10 +2510,6 @@ Elementer.when("[api]",function(){
     Api.query(Api.Queries[val](prop))
   }
 })
-
-
-
-
 //@ 1.Views/Table.js @//
 
 Modal.CrateDatabase = function(){

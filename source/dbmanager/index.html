@@ -4,10 +4,12 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>KodluyoDATABASE</title>
+  <base href="{{ROOT_PATH}}/" />
   <script>
+    window.DBManagerRootPath = "{{ROOT_PATH}}"
     const View = {}
   </script>
-  <script src="root/index.js"></script>
+  <script src="index.js"></script>
   <style>
     @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:ital,wght@0,100..800;1,100..800&display=swap');
     * { box-sizing: border-box;padding:0;margin:0; font-family: "JetBrains Mono", monospace; cursor:default; user-select:none;border:none;}
@@ -75,8 +77,8 @@
       <nav flex-cx style="gap:0px;">
         <div hover wadding size onclick="Modal.WriteSQL()">SQL</div>
         <div hover wadding size onclick="Modal.ShowSQLLogs()">LOG</div>
-        <div hover padding size width-unset onclick="Modal.ExportTables()">EXPORT</div>
-        <div hover padding size width-unset onclick="Modal.ImportTables()">IMPORT</div>
+        <div hover padding size width-unset onclick="window.Modal.ExportTables()">EXPORT</div>
+        <div hover padding size width-unset onclick="window.Modal.ImportTables()">IMPORT</div>
       </nav>
     </div>
   </div>

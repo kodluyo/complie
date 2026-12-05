@@ -16,7 +16,8 @@ import (
 )
 
 type DBEditor struct {
-	DB *sql.DB
+	DB       *sql.DB
+	RootPath string
 }
 
 type QueryRequest struct {
@@ -29,15 +30,12 @@ func (h *DBEditor) UI(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Pragma", "no-cache")
 	w.Header().Set("Expires", "0")
 
-	path := r.URL.Path
-
 	var filePath, contentType string
-
-	switch {
-	case strings.HasSuffix(path, "/"), strings.HasSuffix(path, "/index.html"):
+	switch r.URL.Path {
+	case h.RootPath, h.RootPath + "/", h.RootPath + "/index.html":
 		filePath = "index.html"
 		contentType = "text/html; charset=utf-8"
-	case strings.HasSuffix(path, "/index.js"):
+	case h.RootPath + "/index.js":
 		filePath = "index.js"
 		contentType = "application/javascript; charset=utf-8"
 	default:
@@ -49,6 +47,9 @@ func (h *DBEditor) UI(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
+	}
+	if contentType == "text/html; charset=utf-8" {
+		data = []byte(strings.ReplaceAll(string(data), "{{ROOT_PATH}}", h.RootPath))
 	}
 
 	w.Header().Set("Content-Type", contentType)
@@ -168,9 +169,52 @@ func isSafeIdent(s string) bool {
 	return true
 }
 
+func normalizeMountPath(value string) (string, error) {
+	value = strings.TrimSpace(value)
+	if value == "" || value == "/" {
+		return "", nil
+	}
+	if !strings.HasPrefix(value, "/") {
+		value = "/" + value
+	}
+	value = strings.TrimSuffix(value, "/")
+	for _, segment := range strings.Split(value[1:], "/") {
+		if !isSafeMountSegment(segment) {
+			return "", fmt.Errorf("path must contain valid URL path segments")
+		}
+	}
+	return value, nil
+}
+
+func isSafeMountSegment(segment string) bool {
+	if segment == "" || segment == "." || segment == ".." {
+		return false
+	}
+	for i := 0; i < len(segment); i++ {
+		character := segment[i]
+		isAlphaNumeric := (character >= 'a' && character <= 'z') ||
+			(character >= 'A' && character <= 'Z') ||
+			(character >= '0' && character <= '9')
+		if !isAlphaNumeric && !strings.ContainsRune("-._~!$&'()*+,;=:@", rune(character)) {
+			return false
+		}
+	}
+	return true
+}
+
 func writeJSON(w http.ResponseWriter, data any) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(data)
+}
+
+func newMux(editor *DBEditor) *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET "+editor.RootPath, editor.UI)
+	mux.HandleFunc("GET "+editor.RootPath+"/", editor.UI)
+	mux.HandleFunc("POST "+editor.RootPath+"/api/db/query", editor.RunSQL)
+	mux.HandleFunc("POST "+editor.RootPath+"/api/db/export", editor.ExportTables)
+	mux.HandleFunc("POST "+editor.RootPath+"/api/db/import", editor.ImportTables)
+	return mux
 }
 
 func main() {
@@ -184,13 +228,13 @@ func main() {
 		log.Fatalf("DB baglanti hatasi: %v", err)
 	}
 
-	editor := &DBEditor{DB: db}
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /root", editor.UI)
-	mux.HandleFunc("GET /root/", editor.UI)
-	mux.HandleFunc("POST /root/api/db/query", editor.RunSQL)
-	mux.HandleFunc("POST /root/api/db/export", editor.ExportTables)
-	mux.HandleFunc("POST /root/api/db/import", editor.ImportTables)
+	mountPath, err := normalizeMountPath(Argument("path", ""))
+	if err != nil {
+		log.Fatalf("Gecersiz path parametresi: %v", err)
+	}
+	rootPath := mountPath + "/root"
+	editor := &DBEditor{DB: db, RootPath: rootPath}
+	mux := newMux(editor)
 
 	pass := Argument("pass", "PAROLA_SECRET")
 	port := Argument("port", "0.0.0.0:80")
@@ -199,7 +243,7 @@ func main() {
 		log.Fatalf("Dinleyici baslatilamadi (%s): %v", port, err)
 	}
 
-	securityGate := gate.NewGate("/", pass)
+	securityGate := gate.NewGate(mountPath, pass)
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if securityGate.Check(w, r) {
 			return
