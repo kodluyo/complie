@@ -88,7 +88,8 @@ View.Tables.Show = function(db){
 View.Data = Renderer.render(`
 <div @in="#content" style="height:100%;overflow:auto;padding:1em;">
   <div flex-cx style="margin-bottom:.75em;">
-    <div space style="font-weight:bold;">{_.query}</div>
+    <textarea data-query-editor rows="2" .value="{_.query}" aria-label="SQL query" style="flex:1;min-width:0;min-height:2.5em;max-height:8em;resize:vertical;padding:.5em;background:#1e1e1e;border:1px solid #555;border-radius:.25em;color:inherit;cursor:text;user-select:text;"></textarea>
+    <button type="button" data-run-query style="padding:.5em .75em;background:#333;border:1px solid #555;border-radius:.25em;color:inherit;cursor:pointer;">Run</button>
     @@if _.type == "rows"
       <div>{_.rows.length} rows</div>
     @@end
@@ -135,7 +136,7 @@ View.Data = Renderer.render(`
 </div>
 `)
 
-View.Data.Show = function(result, query, tableContext){
+View.Data.Show = function(result, query, tableContext, database){
   const isRows = result && result.type === "rows";
   const rows = isRows ? (result.rows || []) : [];
   const view = View.Data({
@@ -144,7 +145,18 @@ View.Data.Show = function(result, query, tableContext){
     columns: isRows ? (result.columns || []) : [],
     rows,
     rows_affected: result && result.rows_affected || 0,
-    tableContext: isRows ? tableContext : null
+    tableContext: isRows ? tableContext : null,
+    database
+  });
+
+  const queryEditor = view.querySelector("[data-query-editor]");
+  const runQuery = () => Api.Do(queryEditor.value.trim(), null, {database});
+  view.querySelector("[data-run-query]").addEventListener("click", runQuery);
+  queryEditor.addEventListener("keydown", event => {
+    if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
+      event.preventDefault();
+      runQuery();
+    }
   });
 
   if (isRows && tableContext) {
@@ -184,20 +196,40 @@ Modal.WriteSQL = function(){
   }
 }
 
-Api.Do = async function(sql, tableContext){
+Api.Do = async function(sql, tableContext, options){
   if (!sql) {
     alert("Enter a SQL query.");
     return;
   }
+  const database = tableContext
+    ? tableContext.database
+    : ((options && options.database) || View.ActiveDatabase);
   try {
-    const database = tableContext ? tableContext.database : View.ActiveDatabase;
     const result = await Api.query(sql, database);
-    View.Data.Show(result, sql, tableContext);
+    View.Data.Show(result, sql, tableContext, database);
   } catch (error) {
     console.error("Could not run SQL query:", error);
     alert("Could not run query: " + error.message);
+  } finally {
+    if (!(options && options.skipHistory)) {
+      Api.SaveQueryHash(sql, database, tableContext);
+    }
   }
 }
+
+const restoreSelectQueryFromHash = () => {
+  const sql = Api.ReadQueryHash();
+  if (!Api.IsSelectQuery(sql)) return;
+  const state = window.history.state && window.history.state.sql === sql
+    ? window.history.state
+    : null;
+  Api.Do(sql, state ? state.tableContext : null, {
+    skipHistory: true,
+    database: state ? state.database : null
+  });
+};
+window.addEventListener("popstate", restoreSelectQueryFromHash);
+restoreSelectQueryFromHash();
 
 
 Api.Queries = {}

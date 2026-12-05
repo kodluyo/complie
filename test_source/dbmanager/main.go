@@ -186,6 +186,8 @@ func main() {
 	mux.HandleFunc("GET /root", editor.UI)
 	mux.HandleFunc("GET /root/", editor.UI)
 	mux.HandleFunc("POST /root/api/db/query", editor.RunSQL)
+	mux.HandleFunc("POST /root/api/db/export", editor.ExportTables)
+	mux.HandleFunc("POST /root/api/db/import", editor.ImportTables)
 
 	pass := Argument("pass", "PAROLA_SECRET")
 	port := Argument("port", "0.0.0.0:80")
