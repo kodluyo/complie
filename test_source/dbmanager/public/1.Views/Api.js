@@ -1,4 +1,16 @@
-const API_BASE = "/root/api/db";
+function applicationRootPath() {
+  const configuredPath = window.DBManagerRootPath;
+  if (typeof configuredPath === "string" && configuredPath) {
+    return configuredPath.replace(/\/+$/, "");
+  }
+
+  const currentPath = window.location.pathname
+    .replace(/\/index\.html$/i, "")
+    .replace(/\/+$/, "");
+  return /\/root$/i.test(currentPath) ? currentPath : "/root";
+}
+
+const API_BASE = applicationRootPath() + "/api/db";
 
 function apiUrl(path, params = {}) {
   const query = new URLSearchParams(params);
