@@ -6,6 +6,7 @@ usage() {
 Kullanım:
   manage info port=<PORT> [proto=all|tcp|udp]
   manage info sock=<SOCKET_PATH>
+  manage opened[=all|tcp|udp|unix]
   manage reload port=<PORT> [proto=all|tcp|udp]
   manage reload sock=<SOCKET_PATH>
   manage kill port=<PORT> [proto=all|tcp|udp]
@@ -16,6 +17,7 @@ Kullanım:
   manage info port=80
   manage info port=53 proto=udp
   manage info sock=/app/.socket/example.sock
+  manage opened=tcp
   manage reload port=80
   manage reload sock=/app/.socket/example.sock
   manage kill sock=/app/.socket/example.sock --remove-sock
@@ -95,35 +97,59 @@ get_pids_by_port() {
       all) ss_flags="-tulnp" ;;
     esac
 
-    pids=$(run_priv ss -H $ss_flags 2>/dev/null \
-      | awk -v target_port="$port" '
-          {
+    local ss_output=""
+    local matching_rows=""
+    if ss_output=$(run_priv ss -H $ss_flags 2>/dev/null); then
+      matching_rows=$(printf '%s\n' "$ss_output" | awk -v target_port="$port" '
+        {
+          addr = $4
+          if ($1 ~ /^(tcp|udp|raw|dccp|sctp|mptcp)[0-9]*$/) {
             addr = $5
-            n = split(addr, parts, ":")
-            if (n > 1 && parts[n] == target_port) {
-              print $0
-            }
           }
-        ' \
-      | grep -oE 'pid=[0-9]+' \
-      | cut -d= -f2 \
-      | sort -u || true)
+          n = split(addr, parts, ":")
+          if (n > 1 && parts[n] == target_port) {
+            print $0
+          }
+        }
+      ')
+      pids=$(printf '%s\n' "$matching_rows" \
+        | grep -oE 'pid=[0-9]+' \
+        | cut -d= -f2 \
+        | sort -u || true)
+      if [[ -n "$pids" || -z "$matching_rows" ]]; then
+        echo "$pids"
+        return 0
+      fi
+    fi
   fi
 
   if [[ -z "$pids" ]] && command -v lsof >/dev/null 2>&1; then
-    local lsof_proto="-i:${port}"
-    [[ "$proto" == "tcp" ]] && lsof_proto="-iTCP:${port}"
-    [[ "$proto" == "udp" ]] && lsof_proto="-iUDP:${port}"
-
-    pids=$(run_priv lsof -ti "$lsof_proto" 2>/dev/null | sort -u || true)
+    local lsof_pids=""
+    if [[ "$proto" == "tcp" || "$proto" == "all" ]]; then
+      lsof_pids+=$(run_priv lsof -nP -t "-iTCP:${port}" -sTCP:LISTEN 2>/dev/null || true)
+      lsof_pids+=$'\n'
+    fi
+    if [[ "$proto" == "udp" || "$proto" == "all" ]]; then
+      lsof_pids+=$(run_priv lsof -nP -Fpn "-iUDP:${port}" 2>/dev/null \
+        | awk -v target_port="$port" '
+            substr($0, 1, 1) == "p" {
+              pid = substr($0, 2)
+            }
+            substr($0, 1, 1) == "n" {
+              addr = substr($0, 2)
+              sub(/->.*/, "", addr)
+              n = split(addr, parts, ":")
+              if (n > 1 && parts[n] == target_port) {
+                print pid
+              }
+            }
+          ' || true)
+    fi
+    pids=$(printf '%s\n' "$lsof_pids" | grep -E '^[0-9]+$' | sort -u || true)
   fi
 
   if [[ -z "$pids" ]] && command -v fuser >/dev/null 2>&1; then
     local raw_pids=""
-    if [[ "$proto" == "tcp" || "$proto" == "all" ]]; then
-      raw_pids+=$(run_priv fuser -n tcp "$port" 2>/dev/null | tr -s '[:space:]' '\n' || true)
-      raw_pids+=$'\n'
-    fi
     if [[ "$proto" == "udp" || "$proto" == "all" ]]; then
       raw_pids+=$(run_priv fuser -n udp "$port" 2>/dev/null | tr -s '[:space:]' '\n' || true)
     fi
@@ -170,6 +196,96 @@ cmd_info() {
     if run_priv kill -0 "$pid" 2>/dev/null; then
       ps -fp "$pid"
     fi
+  done
+}
+
+cmd_opened() {
+  local filter="$1"
+
+  if ! command -v ss >/dev/null 2>&1; then
+    echo "Hata: 'opened' komutu için 'ss' aracı gereklidir." >&2
+    return 1
+  fi
+
+  local port_rows=""
+  local socket_rows=""
+  if [[ "$filter" != "unix" ]]; then
+    case "$filter" in
+      all)
+        if ! port_rows=$(run_priv ss -H -tanup); then
+          echo "Hata: Açık portlar 'ss' ile listelenemedi." >&2
+          return 1
+        fi
+        ;;
+      tcp)
+        if ! port_rows=$(run_priv ss -H -tanp); then
+          echo "Hata: TCP bağlantıları 'ss' ile listelenemedi." >&2
+          return 1
+        fi
+        ;;
+      udp)
+        if ! port_rows=$(run_priv ss -H -uanp); then
+          echo "Hata: UDP bağlantıları 'ss' ile listelenemedi." >&2
+          return 1
+        fi
+        ;;
+    esac
+  fi
+  if [[ "$filter" == "all" || "$filter" == "unix" ]]; then
+    if ! socket_rows=$(run_priv ss -H -xap); then
+      echo "Hata: Açık Unix socket'leri 'ss' ile listelenemedi." >&2
+      return 1
+    fi
+  fi
+
+  printf '%-40s | %-10s | %s\n' "PORT, SOCKET" "PID" "PATH"
+  local kind rows endpoint pid path
+  for kind in port socket; do
+    if [[ "$kind" == "port" ]]; then
+      [[ "$filter" == "unix" ]] && continue
+      rows="$port_rows"
+    else
+      [[ "$filter" != "all" && "$filter" != "unix" ]] && continue
+      rows="$socket_rows"
+    fi
+
+    while IFS=$'\t' read -r endpoint pid; do
+      [[ -z "$endpoint" ]] && continue
+      path="-"
+      if [[ "$pid" =~ ^[0-9]+$ ]]; then
+        path=$(run_priv readlink "/proc/$pid/exe" 2>/dev/null || true)
+        [[ -z "$path" ]] && path="[unavailable]"
+      else
+        pid="-"
+      fi
+      printf '%-40s | %-10s | %s\n' "$endpoint" "$pid" "$path"
+    done < <(
+      printf '%s\n' "$rows" | awk -v kind="$kind" '
+        {
+          if (kind == "port") {
+            if ($1 ~ /^(tcp|udp|raw|dccp|sctp|mptcp)[0-9]*$/) {
+              endpoint = "PORT " $1 " " $2 " " $5
+            } else {
+              endpoint = "PORT " $1 " " $4
+            }
+          } else {
+            endpoint = "SOCKET " $5
+          }
+
+          processes = $0
+          found = 0
+          while (match(processes, /pid=[0-9]+/)) {
+            pid = substr(processes, RSTART + 4, RLENGTH - 4)
+            print endpoint "\t" pid
+            processes = substr(processes, RSTART + RLENGTH)
+            found = 1
+          }
+          if (!found) {
+            print endpoint "\t-"
+          }
+        }
+      '
+    )
   done
 }
 
@@ -369,6 +485,25 @@ main() {
   if [[ "$subcommand" == "create" ]]; then
     shift
     cmd_create "$@"
+    return $?
+  fi
+
+  if [[ "$subcommand" == "opened" || "$subcommand" == opened=* ]]; then
+    if (( $# != 1 )); then
+      usage
+    fi
+    local opened_filter="all"
+    if [[ "$subcommand" == opened=* ]]; then
+      opened_filter="${subcommand#opened=}"
+    fi
+    case "$opened_filter" in
+      all|tcp|udp|unix) ;;
+      *)
+        echo "Hata: Geçersiz opened filtresi ('$opened_filter'). Beklenen: all|tcp|udp|unix" >&2
+        usage
+        ;;
+    esac
+    cmd_opened "$opened_filter"
     return $?
   fi
 
