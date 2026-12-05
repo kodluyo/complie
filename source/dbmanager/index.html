@@ -23,8 +23,7 @@
     [flex-y][center], [flex-y].center,.flex-y[center], .flex-y.center{align-items:center;}
     [gap-0],.gap-0{gap:0;}
     [padding]{padding:.5em}
-    [wadding]{padding:.5em 1em}
-    
+    [wadding]{padding:.5em 1em;width:fit-content}
     [space]{flex:1}
 
 
@@ -69,14 +68,15 @@
   <div id="up" flex-cx style="grid-column:1 / -1; background:#0002; box-shadow: 0 0 10px black;gap:0;">
     <div style="width:240px;" flex-cx>
       <svg padding xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 128 128"><rect width="128" height="128" rx="30" ry="30" /><path fill="#EFE" stroke="#EFE" stroke-width="3" d="m45 63.9q1.7 1.3 3.8 3.2 2.2 1.9 4.3 4.1 2.1 2.2 4 4.6 1.9 2.2 3 4.2h-6.2q-1.2-2-2.9-4-1.8-2-3.8-3.9-2-1.9-4-3.5-1.9-1.6-3.5-2.6v14h-5.2v-42.8l5.2-0.9v26.7q3.5-3 6.9-6 3.5-3 6.3-6.2h6.1q-2.7 3.2-6.6 6.6-3.8 3.4-7.4 6.5zm17 26.5v-4.4h30.5v4.4z" /></svg>
-      <div padding space><b>KodluyoDatabase</b></div>
+      <div padding space hover onclick="Api.ClearQueryHash()" title="Clear saved query"><b>KodluyoDatabase</b></div>
       <div padding hover size icon="plus" onclick="Modal.CrateDatabase()"><svg xmlns="http://www.w3.org/2000/svg" height="24px" viewBox="0 -960 960 960" width="24px" fill="currentColor"><path d="M451.5-131.5Q440-143 440-160v-280H160q-17 0-28.5-11.5T120-480q0-17 11.5-28.5T160-520h280v-280q0-17 11.5-28.5T480-840q17 0 28.5 11.5T520-800v280h280q17 0 28.5 11.5T840-480q0 17-11.5 28.5T800-440H520v280q0 17-11.5 28.5T480-120q-17 0-28.5-11.5Z"></path></svg></div>
     </div>
     <div space>
       <nav flex-cx style="gap:0px;">
-        <div hover wadding size width-unset onclick="Modal.WriteSQL()">SQL</div>
-        <div hover wadding size width-unset onclick="Modal.ShowSQLLogs()">LOG</div>
-        <div hover wadding size width-unset>IMPORT</div>
+        <div hover wadding size onclick="Modal.WriteSQL()">SQL</div>
+        <div hover wadding size onclick="Modal.ShowSQLLogs()">LOG</div>
+        <div hover padding size width-unset onclick="Modal.ExportTables()">EXPORT</div>
+        <div hover padding size width-unset onclick="Modal.ImportTables()">IMPORT</div>
       </nav>
     </div>
   </div>
