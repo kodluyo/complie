@@ -10,7 +10,7 @@ Kullanım:
   manage reload sock=<SOCKET_PATH>
   manage kill port=<PORT> [proto=all|tcp|udp]
   manage kill sock=<SOCKET_PATH> [--remove-sock]
-  manage create name=<SERVICE_NAME> cmd=<COMMAND> [ARGS...]
+  manage create name=<SERVICE_NAME> cmd=<COMMAND> [ARGS...] [workdir=<DIR>]
 
 Örnekler:
   manage info port=80
@@ -19,7 +19,7 @@ Kullanım:
   manage reload port=80
   manage reload sock=/app/.socket/example.sock
   manage kill sock=/app/.socket/example.sock --remove-sock
-  manage create name=explorer cmd=/app/complie/explorer port="${SYSTEM}"
+  manage create name=explorer cmd=/app/compile/explorer --port 80 workdir=/app/compile
 EOF
   exit 1
 }
@@ -75,7 +75,6 @@ run_priv() {
     return 1
   fi
 
-  # İlk çağrıda veya yetki süresi dolduğunda sudo kimlik doğrulamasını iste
   if ! sudo -n true 2>/dev/null; then
     sudo -v
   fi
@@ -97,10 +96,11 @@ get_pids_by_port() {
     esac
 
     pids=$(run_priv ss -H $ss_flags 2>/dev/null \
-      | awk -v p=":$port" '
+      | awk -v target_port="$port" '
           {
             addr = $5
-            if (substr(addr, length(addr) - length(p) + 1) == p) {
+            n = split(addr, parts, ":")
+            if (n > 1 && parts[n] == target_port) {
               print $0
             }
           }
@@ -158,17 +158,21 @@ cmd_info() {
   local pids="$2"
 
   if [[ -z "$pids" ]]; then
-    echo "$target_desc üzerinde çalışan bir süreç bulunamadı."
+    echo "$target_desc üzerinde çalışan bir süreç bulunamadı." >&2
     return 1
   fi
 
   echo "$target_desc kullanan PID(ler): $(echo "$pids" | tr '\n' ' ')"
   for pid in $pids; do
+    if [[ ! "$pid" =~ ^[0-9]+$ ]] || (( pid <= 1 )); then
+      continue
+    fi
     if run_priv kill -0 "$pid" 2>/dev/null; then
       ps -fp "$pid"
     fi
   done
 }
+
 cmd_reload() {
   local target_desc="$1"
   local pids="$2"
@@ -250,57 +254,6 @@ cmd_kill() {
   fi
 }
 
-cmd_kill() {
-  local target_desc="$1"
-  local pids="$2"
-  local sock_path="${3:-}"
-  local remove_sock="${4:-0}"
-
-  if [[ -z "$pids" ]]; then
-    echo "$target_desc üzerinde sonlandırılacak süreç bulunamadı." >&2
-    if [[ -n "$sock_path" && "$remove_sock" -eq 1 && -e "$sock_path" ]]; then
-      echo "Artakalan soket dosyası siliniyor: $sock_path"
-      run_priv rm -f "$sock_path"
-    fi
-    return 1
-  fi
-
-  for pid in $pids; do
-    if ! run_priv kill -0 "$pid" 2>/dev/null; then
-      continue
-    fi
-
-    echo "PID $pid için SIGTERM gönderiliyor..."
-    if ! run_priv kill -TERM "$pid" 2>/dev/null; then
-      echo "Hata: PID $pid için SIGTERM gönderilemedi." >&2
-      return 1
-    fi
-
-    local waited=0
-    while run_priv kill -0 "$pid" 2>/dev/null && (( waited < 5 )); do
-      sleep 1
-      ((waited += 1))
-    done
-
-    if run_priv kill -0 "$pid" 2>/dev/null; then
-      echo "PID $pid kapanmadı, SIGKILL gönderiliyor..."
-      if run_priv kill -KILL "$pid" 2>/dev/null; then
-        echo "PID $pid: SIGKILL ile sonlandırıldı."
-      else
-        echo "Hata: PID $pid için SIGKILL gönderilemedi." >&2
-        return 1
-      fi
-    else
-      echo "PID $pid: Başarıyla sonlandırıldı."
-    fi
-  done
-
-  if [[ -n "$sock_path" && "$remove_sock" -eq 1 && -e "$sock_path" ]]; then
-    echo "Soket dosyası siliniyor: $sock_path"
-    run_priv rm -f "$sock_path"
-  fi
-}
-
 systemd_escape_exec() {
   local out=""
   local part
@@ -338,20 +291,38 @@ cmd_create() {
   local raw_name="${BASH_REMATCH[1]}"
 
   if [[ ! "$cmd_arg" =~ ^cmd=(.+)$ ]]; then
-    echo "Hata: Geçersiz cmd parametresi ('$cmd_arg'). Beklenen biçim: cmd=/app/complie/explorer" >&2
+    echo "Hata: Geçersiz cmd parametresi ('$cmd_arg'). Beklenen biçim: cmd=/app/compile/explorer" >&2
     exit 1
   fi
   local first_cmd="${BASH_REMATCH[1]}"
 
   local service_name="${raw_name%.service}"
-
   if [[ -z "$service_name" || ! "$service_name" =~ ^[a-zA-Z0-9@._-]+$ ]]; then
     echo "Hata: Geçersiz servis adı ('$raw_name')." >&2
     return 1
   fi
 
+  local workdir=""
+  local exec_args=()
+  local arg
+  for arg in "$@"; do
+    if [[ "$arg" =~ ^workdir=(.+)$ ]]; then
+      workdir="${BASH_REMATCH[1]}"
+    else
+      exec_args+=("$arg")
+    fi
+  done
+
+  if [[ -z "$workdir" ]]; then
+    workdir="$(dirname "$first_cmd")"
+  fi
+
   local exec_cmd
-  exec_cmd=$(systemd_escape_exec "$first_cmd" "$@")
+  if (( ${#exec_args[@]} > 0 )); then
+    exec_cmd=$(systemd_escape_exec "$first_cmd" "${exec_args[@]}")
+  else
+    exec_cmd=$(systemd_escape_exec "$first_cmd")
+  fi
 
   local unit_path="/etc/systemd/system/${service_name}.service"
   local unit_content
@@ -365,6 +336,7 @@ After=network-online.target
 Type=simple
 User=root
 Group=root
+WorkingDirectory=${workdir}
 ExecStart=${exec_cmd}
 ExecReload=/bin/kill -HUP \$MAINPID
 Restart=on-failure
