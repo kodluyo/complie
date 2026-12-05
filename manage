@@ -169,7 +169,6 @@ cmd_info() {
     fi
   done
 }
-
 cmd_reload() {
   local target_desc="$1"
   local pids="$2"
@@ -180,6 +179,11 @@ cmd_reload() {
   fi
 
   for pid in $pids; do
+    if [[ ! "$pid" =~ ^[0-9]+$ ]] || (( pid <= 1 )); then
+      echo "Uyarı: Güvenlik nedeniyle geçersiz veya korunan PID atlandı: '$pid'" >&2
+      continue
+    fi
+
     echo "PID $pid için SIGHUP (1) gönderiliyor..."
     if run_priv kill -HUP "$pid" 2>/dev/null; then
       echo "PID $pid: SIGHUP başarıyla gönderildi."
@@ -188,6 +192,62 @@ cmd_reload() {
       return 1
     fi
   done
+}
+
+cmd_kill() {
+  local target_desc="$1"
+  local pids="$2"
+  local sock_path="${3:-}"
+  local remove_sock="${4:-0}"
+
+  if [[ -z "$pids" ]]; then
+    echo "$target_desc üzerinde sonlandırılacak süreç bulunamadı." >&2
+    if [[ -n "$sock_path" && "$remove_sock" -eq 1 && -e "$sock_path" ]]; then
+      echo "Artakalan soket dosyası siliniyor: $sock_path"
+      run_priv rm -f "$sock_path"
+    fi
+    return 1
+  fi
+
+  for pid in $pids; do
+    if [[ ! "$pid" =~ ^[0-9]+$ ]] || (( pid <= 1 )); then
+      echo "Uyarı: Güvenlik nedeniyle geçersiz veya korunan PID atlandı: '$pid'" >&2
+      continue
+    fi
+
+    if ! run_priv kill -0 "$pid" 2>/dev/null; then
+      continue
+    fi
+
+    echo "PID $pid için SIGTERM gönderiliyor..."
+    if ! run_priv kill -TERM "$pid" 2>/dev/null; then
+      echo "Hata: PID $pid için SIGTERM gönderilemedi." >&2
+      return 1
+    fi
+
+    local waited=0
+    while run_priv kill -0 "$pid" 2>/dev/null && (( waited < 5 )); do
+      sleep 1
+      ((waited += 1))
+    done
+
+    if run_priv kill -0 "$pid" 2>/dev/null; then
+      echo "PID $pid kapanmadı, SIGKILL gönderiliyor..."
+      if run_priv kill -KILL "$pid" 2>/dev/null; then
+        echo "PID $pid: SIGKILL ile sonlandırıldı."
+      else
+        echo "Hata: PID $pid için SIGKILL gönderilemedi." >&2
+        return 1
+      fi
+    else
+      echo "PID $pid: Başarıyla sonlandırıldı."
+    fi
+  done
+
+  if [[ -n "$sock_path" && "$remove_sock" -eq 1 && -e "$sock_path" ]]; then
+    echo "Soket dosyası siliniyor: $sock_path"
+    run_priv rm -f "$sock_path"
+  fi
 }
 
 cmd_kill() {
