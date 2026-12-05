@@ -3,12 +3,18 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Minimal Go DB Editor</title>
+  <title>KodluyoDATABASE</title>
   <script>
-    window.$=window.$||((e,t=document)=>t.querySelector(e)),window.$$=window.$$||((e,t=document)=>Array.from(t.querySelectorAll(e)));const Elementer={render:function(e){var t=-1==e.indexOf("xmlns=")?"text/html":"image/svg+xml",n=Elementer.render.parser.parseFromString(e,t);return"text/html"==t?n.body.firstChild:n.firstChild}};Elementer.render.parser=new DOMParser,Elementer.when=function(e,t,n=0,r="on"){if(!Elementer.when.observer){Elementer.when.triggers=[],Elementer.when.check=function(e){for(const t of e)if(t.nodeType===Node.ELEMENT_NODE)for(const e of[...Elementer.when.triggers]){t.matches(e.selector)&&(e.process.call(t,t),"once"===e.type&&Elementer.when.triggers.splice(Elementer.when.triggers.indexOf(e),1));for(const n of t.querySelectorAll(e.selector))e.process.call(n,n),"once"===e.type&&Elementer.when.triggers.splice(Elementer.when.triggers.indexOf(e),1)}},Elementer.when.observer=new MutationObserver(e=>{for(const t of e)"childList"===t.type&&Elementer.when.check(t.addedNodes)}),Elementer.when.observer.observe(document.documentElement,{childList:!0,subtree:!0});const e=()=>Elementer.when.check([document.documentElement]);"interactive"===document.readyState||"complete"===document.readyState?e():document.addEventListener("DOMContentLoaded",e)}Elementer.when.triggers.push({selector:e,process:t,order:n,type:r})},Elementer.then=function(e,t,n=0,r="on"){Elementer.then.observer||(Elementer.then.triggers=[],Elementer.then.check=function(e){for(const t of e)if(t.nodeType===Node.ELEMENT_NODE)for(const e of[...Elementer.then.triggers]){t.matches(e.selector)&&(e.process.call(t,t),"once"===e.type&&Elementer.then.triggers.splice(Elementer.then.triggers.indexOf(e),1));for(const n of t.querySelectorAll(e.selector))e.process.call(n,n),"once"===e.type&&Elementer.then.triggers.splice(Elementer.then.triggers.indexOf(e),1)}},Elementer.then.observer=new MutationObserver(e=>{for(const t of e)"childList"===t.type&&Elementer.then.check(t.removedNodes)}),Elementer.then.observer.observe(document.documentElement,{childList:!0,subtree:!0})),Elementer.then.triggers.push({selector:e,process:t,order:n,type:r})},Element.prototype.addNext=function(e){if(this.parentNode)return this.parentNode.insertBefore(e,this.nextSibling),this},Element.prototype.addPrev=function(e){if(this.parentNode)return this.parentNode.insertBefore(e,this),this},Element.prototype.index=function(e){const t=this.parentNode;if(!t)return void 0===e?-1:this;if(void 0===e){let e=0,t=this.previousElementSibling;for(;t;)e++,t=t.previousElementSibling;return e}if("number"!=typeof e||e<0)return this;let n=t.children[e];return n!==this&&(n?t.insertBefore(this,n):t.appendChild(this)),this},Element.prototype.empty=function(){return this.replaceChildren(),this},Element.prototype.attr=function(e,t){return void 0===t?this.getAttribute(e):(this.setAttribute(e,t),this)},Element.prototype.parent=function(){return this.parentElement},Element.prototype.prev=function(){return this.previousElementSibling},Element.prototype.next=function(){return this.nextElementSibling},Element.prototype.child=function(e){return this.children[e]||null},Element.prototype.first=function(){return this.firstElementChild},Element.prototype.last=function(){return this.lastElementChild},Element.prototype.toggle=function(e){return this.classList.toggle(e)},Element.prototype.css=function(e){for(let t in e)this.style[t]=e[t];return this},Element.prototype.html=function(e){return void 0===e?this.innerHTML:(this.innerHTML=e,this)},Element.prototype.out=function(e){return void 0===e?this.outerHTML:(this.innerHTML=e,this)},Object.defineProperty(Window.prototype,"body",{get(){return this.document.body}}),Object.defineProperty(Window.prototype,"isDesktop",{get:()=>window.innerWidth>960}),Object.defineProperty(Window.prototype,"isTablet",{get:()=>window.innerWidth>540&&window.innerWidth<=960}),Object.defineProperty(Window.prototype,"isMobile",{get:()=>window.innerWidth<=540}),Object.defineProperty(Window.prototype,"isNotMobile",{get:()=>window.innerWidth>540});
+    const View = {}
   </script>
+  <script src="root/index.js"></script>
   <style>
-    * { box-sizing: border-box;padding:0;margin:0; font-family:monospace; }
+    @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:ital,wght@0,100..800;1,100..800&display=swap');
+    * { box-sizing: border-box;padding:0;margin:0; font-family: "JetBrains Mono", monospace; cursor:default; user-select:none;border:none;}
+    body{--front:#FFF;--back:#111;--color:#DE11BA;--light:#FFF2;}
+    button,input,textarea{font-size:1em;background: transparent;outline: none;color:var(--front);}
+    :root{font-size:12px;}
+
     [flex-x],.flex-x{display:flex;flex-direction:row;gap:.5em;}
     [flex-y],.flex-y{display:flex;flex-direction:column;gap:.5em;}
     [flex-cx],.flex-cx{display:flex;flex-direction:row;gap:.5em;align-items:center;}
@@ -16,630 +22,65 @@
     [flex-x][center], [flex-x].center,.flex-x[center], .flex-x.center{align-items:center;}
     [flex-y][center], [flex-y].center,.flex-y[center], .flex-y.center{align-items:center;}
     [gap-0],.gap-0{gap:0;}
+    [padding]{padding:.5em}
+    [wadding]{padding:.5em 1em}
+    
+    [space]{flex:1}
 
+
+    [hover] {position: relative;overflow:hidden;}
+    [hover]::before {content: "";position: absolute;inset: 0;background: var(--light);opacity: 0;pointer-events: none;transition: opacity 0.15s ease;}
+    [hover]:hover::before {opacity: 1;}
+    [hover],[hover] *{cursor:pointer;}
 
     
-    body { margin: 0; display: flex; height: 100vh; background: #f3f4f6; color: #111827; }
-    aside { flex: 0 0 250px; background: #f9fafb; color: #111827; display: flex; flex-direction: column; overflow-y: auto; border-right: 1px solid #d1d5db; }
-    aside h2 { margin: 0; padding: 8px; border-bottom: 1px solid #d1d5db; font-size: 14px; text-transform: uppercase; letter-spacing: .05em; color: #374151; }
-    #databasesList { display: flex; flex-direction: column; gap: 0; }
-    .tbl-btn { text-align: left; background: transparent; color: #1f2937; border: 1px solid #d1d5db; padding: 7px 10px; border-radius: 0; cursor: pointer; font-size: 13px; }
-    .tbl-btn:hover, .tbl-btn.active { background: #e5e7eb; border-color: #9ca3af; color: #111827; }
-    .db-group { display: flex; flex-direction: column; gap: 0; border-bottom: 1px solid #d1d5db; }
-    .db-heading { display: flex; align-items: stretch; gap: 0; }
-    .db-btn { flex: 1; text-align: left; background: #f3f4f6; color: #1f2937; border: 1px solid #d1d5db; padding: 8px 10px; border-radius: 0; cursor: pointer; font-size: 13px; }
-    .db-btn:hover, .db-btn.active { background: #e5e7eb; color: #111827; }
-    .db-add { flex: 0 0 32px; width: 32px; padding: 6px; font-size: 18px; line-height: 1; }
-    .db-tables { display: flex; flex-direction: column; gap: 0; padding: 0; }
-    main { flex: 1; min-width: 0; display: flex; flex-direction: column; padding: 0; gap: 0; overflow: hidden; }
-    .query-tabs { display: flex; gap: 0; border-bottom: 1px solid #d1d5db; }
-    .query-tab { background: transparent; color: #374151; border-radius: 0; border-bottom: 2px solid transparent; }
-    .query-tab:hover, .query-tab.active { background: #e5e7eb; color: #111827; border-bottom-color: #6b7280; }
-    .panel { background: #fff; border: 1px solid #d1d5db; border-radius: 0; padding: 0; display: flex; flex-direction: column; gap: 0; }
-    .toolbar { padding: 8px; }
-    .toolbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-    .toolbar h3 { margin: 0; font-size: 16px; }
-    .actions { display: flex; gap: 8px; align-items: center; }
-    button { background: #2563eb; color: #fff; border: none; padding: 7px 12px; border-radius: 0; cursor: pointer; font-size: 13px; }
-    button:hover { background: #d1d5db; color: #111827; }
-    button:disabled { background: #e5e7eb; color: #6b7280; cursor: not-allowed; }
-    button.secondary { background: #2563eb; color: #fff; }
-    button.secondary:hover { background: #d1d5db; color: #111827; }
-    button.danger { background: #dc2626; color: #fff; }
-    button.danger:hover { background: #fff1f2; color: #b91c1c; }
-    button.sm { padding: 4px 8px; font-size: 12px; }
-    textarea.sql-box { width: 100%; min-height: 76px;  font-size: 13px; padding: 8px; border: 1px solid #9ca3af; border-radius: 0; resize: vertical; }
-    .table-wrap { overflow: auto; max-height: 360px; border: 0; border-top: 1px solid #d1d5db; border-radius: 0; }
-    table { width: max-content; min-width: 100%; border-collapse: collapse; font-size: 13px; }
-    th, td { border: 1px solid #d1d5db; padding: 6px 8px; text-align: left; white-space: nowrap; max-width: 320px; overflow: hidden; text-overflow: ellipsis; }
-    th { background: #f3f4f6; position: sticky; top: 0; z-index: 1; font-weight: 600; }
-    tbody tr:nth-child(even) { background: #f9fafb; }
-    tbody tr:hover { background: #eff6ff; }
-    .row-actions { white-space: nowrap; }
-    .row-actions button + button { margin-left: 4px; }
-    .status { font-size: 12px; color: #4b5563; }
-    .error { color: #dc2626; font-size: 13px; white-space: pre-wrap; }
-    dialog { border: 1px solid #9ca3af; border-radius: 0; padding: 16px; width: 480px; max-width: 95vw; }
-    dialog textarea { width: 100%; height: 180px; font-size: 12px; padding: 8px; }
-    .workspace-view { flex: 1; min-height: 0; }
-    .editor-view { display: flex; flex-direction: column; gap: 0; }
-    .editor-view[hidden], .create-table-view[hidden] { display: none; }
-    .create-table-view { overflow: auto; }
-    .create-table-panel { min-height: 100%; }
-    .form-field { display: flex; flex-direction: column; gap: 4px; margin: 0; padding: 8px; font-size: 13px; }
-    .table-name-input, .column-row input, .column-row select { min-width: 0; padding: 7px; border: 1px solid #9ca3af; border-radius: 0; }
-    .table-name-input { width: min(420px, 100%); }
-    .column-list { display: flex; flex-direction: column; gap: 0; overflow-x: auto; }
-    .column-heading, .column-row { display: grid; grid-template-columns: 40px 40px 40px 110px 110px minmax(150px, 1fr) 85px 78px minmax(180px, 1fr); align-items: center; gap: 0; min-width: 900px; }
-    .column-heading { background: #f3f4f6; border-top: 1px solid #d1d5db; border-bottom: 1px solid #d1d5db; color: #374151; font-size: 12px; font-weight: 600; }
-    .column-heading > * { padding: 6px 4px; border-right: 1px solid #d1d5db; }
-    .column-row { border-bottom: 1px solid #d1d5db; }
-    .column-row > * { border-right: 1px solid #d1d5db; }
-    .column-row > button { width: 100%; height: 34px; padding: 4px; }
-    .column-row .move-down, .column-row .move-up { background: #e5e7eb; color: #4b5563; font-size: 18px; }
-    .column-row .move-down:hover, .column-row .move-up:hover { background: #d1d5db; color: #111827; }
-    .column-row .move-down:disabled, .column-row .move-up:disabled { background: #f3f4f6; color: #9ca3af; }
-    .column-row .column-default-enabled { width: 100%; display: flex; justify-content: center; align-items: center; gap: 4px; white-space: nowrap; }
-    .column-row .column-default-enabled input { margin: 0; }
-    .column-length-cell { width: 100%; min-width: 0; height: 34px; display: flex; }
-    .column-length-cell input { width: 100%; }
-    .column-row .remove-column { background: #dc2626; color: #fff; font-size: 18px; }
-    .column-row .remove-column:hover { background: #fff1f2; color: #b91c1c; }
-    .create-error { min-height: 18px; color: #dc2626; font-size: 13px; white-space: pre-wrap; }
+
+    [down],.down{transition:0.1s;}
+    [down]:active,.down:active{transform:scale(0.9);}
+    .hide{display:none}
+    
+    [color]{background:var(--color);color:white;}
+    [light]{background:var(--light);}
+
+    [size]{
+      width:32px;
+      height:32px;
+      padding:4px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    [width-unset]{
+      width:unset;
+    }
+    body{
+      background:#181818;
+      color:white;
+    }
+
+    [icon] svg {width: 1.5em;height: 1.5em;}
+    [radius],[round]{border-radius:.25em;}
+
+    [scroll-none] {overflow: auto;scrollbar-width: none;-ms-overflow-style: none;}
+    [scroll-none]::-webkit-scrollbar {display: none;}
+
   </style>
-</head>
-<body>
-  <aside>
-    <h2>DataBases</h2>
-    <div id="databasesList"></div>
-  </aside>
-
-  <main>
-    <nav class="query-tabs" aria-label="SQL komutları">
-      <button class="query-tab active" data-tab="SQL" onclick="selectQueryTab('SQL')">SQL</button>
-      <button class="query-tab" data-tab="SELECT" onclick="selectQueryTab('SELECT')">SELECT</button>
-      <button class="query-tab" data-tab="INSERT" onclick="selectQueryTab('INSERT')">INSERT</button>
-      <button class="query-tab" data-tab="ALTER" onclick="selectQueryTab('ALTER')">ALTER (Tablo düzenleme)</button>
-    </nav>
-
-    <div id="editorView" class="workspace-view editor-view">
-      <div class="panel">
-        <div class="toolbar">
-          <h3>SQL Sorgusu</h3>
-          <div class="actions">
-            <span class="status">Kısayol: Ctrl + Enter</span>
-            <button onclick="runSQL()">Çalıştır</button>
-          </div>
-        </div>
-        <textarea id="sqlInput" class="sql-box" placeholder="SELECT * FROM users LIMIT 20;"></textarea>
-        <div id="sqlMessage"></div>
-        <div id="sqlResultWrap" class="table-wrap" style="display:none;max-height:200px;">
-          <table id="sqlResultTable"></table>
-        </div>
-      </div>
-
-      <div class="panel" style="flex:1;min-height:0;">
-        <div class="toolbar">
-          <h3 id="currentTableTitle">Bir tablo seçin</h3>
-          <div class="actions" id="tableActions" style="display:none;">
-            <button onclick="openInsertModal()">+ Yeni Satır (JSON)</button>
-            <button class="secondary" onclick="loadRows(currentTable)">Yenile</button>
-          </div>
-        </div>
-        <div id="tableMessage"></div>
-        <div class="table-wrap" style="flex:1;max-height:none;">
-          <table id="dataTable"></table>
-        </div>
-      </div>
+<body style="display:grid; margin:0; max-height:100vh; height:100vh; grid-template-columns:240px 1fr; grid-template-rows:32px 1fr;">
+  <div id="up" flex-cx style="grid-column:1 / -1; background:#0002; box-shadow: 0 0 10px black;gap:0;">
+    <div style="width:240px;" flex-cx>
+      <svg padding xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 128 128"><rect width="128" height="128" rx="30" ry="30" /><path fill="#EFE" stroke="#EFE" stroke-width="3" d="m45 63.9q1.7 1.3 3.8 3.2 2.2 1.9 4.3 4.1 2.1 2.2 4 4.6 1.9 2.2 3 4.2h-6.2q-1.2-2-2.9-4-1.8-2-3.8-3.9-2-1.9-4-3.5-1.9-1.6-3.5-2.6v14h-5.2v-42.8l5.2-0.9v26.7q3.5-3 6.9-6 3.5-3 6.3-6.2h6.1q-2.7 3.2-6.6 6.6-3.8 3.4-7.4 6.5zm17 26.5v-4.4h30.5v4.4z" /></svg>
+      <div padding space><b>KodluyoDatabase</b></div>
+      <div padding hover size icon="plus" onclick="Modal.CrateDatabase()"><svg xmlns="http://www.w3.org/2000/svg" height="24px" viewBox="0 -960 960 960" width="24px" fill="currentColor"><path d="M451.5-131.5Q440-143 440-160v-280H160q-17 0-28.5-11.5T120-480q0-17 11.5-28.5T160-520h280v-280q0-17 11.5-28.5T480-840q17 0 28.5 11.5T520-800v280h280q17 0 28.5 11.5T840-480q0 17-11.5 28.5T800-440H520v280q0 17-11.5 28.5T480-120q-17 0-28.5-11.5Z"></path></svg></div>
     </div>
-
-    <section id="createTableView" class="workspace-view create-table-view" hidden>
-      <div class="panel create-table-panel">
-        <div class="toolbar">
-          <h3>Yeni tablo oluştur</h3>
-          <span class="status">Veritabanı: <strong id="createTableDatabase"></strong></span>
-        </div>
-        <label class="form-field">
-          Tablo adı
-          <input id="createTableName" class="table-name-input" type="text" required autocomplete="off">
-        </label>
-        <div class="toolbar">
-          <strong>Kolonlar</strong>
-          <button type="button" class="secondary" onclick="addColumnRow()">+ Kolon ekle</button>
-        </div>
-        <div class="column-heading">
-          <span>↓</span><span>↑</span><span>×</span><span>Tipi</span><span>Türü</span>
-          <span>Name</span><span>Length</span><span>DEF</span><span>Default metin</span>
-        </div>
-        <div id="columnRows" class="column-list"></div>
-        <div id="createTableError" class="create-error" role="status"></div>
-        <div class="actions" style="justify-content:flex-end;">
-          <button type="button" class="secondary" onclick="closeCreateTableView()">İptal</button>
-          <button type="button" onclick="createTable()">Tablo oluştur</button>
-        </div>
-      </div>
-    </section>
-  </main>
-
-  <dialog id="rowDialog">
-    <form method="dialog" onsubmit="saveModalRow(event)">
-      <h3 id="modalTitle" style="margin-top:0;">Satır</h3>
-      <textarea id="modalJson"></textarea>
-      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:10px;">
-        <button type="button" class="secondary" onclick="document.getElementById('rowDialog').close()">İptal</button>
-        <button type="submit">Kaydet</button>
-      </div>
-    </form>
-  </dialog>
-
-  <script>
-    let currentTable = "";
-    let currentDatabase = "";
-    let currentColumns = [];
-    let currentRows = [];
-    let modalMode = "insert";
-    let editingRowId = null;
-    let createTableTarget = null;
-    const API_BASE = "/root/api/db";
-
-    function apiUrl(path, params = {}) {
-      const query = new URLSearchParams(params);
-      const search = query.toString();
-      return `${API_BASE}/${path}${search ? `?${search}` : ""}`;
-    }
-
-    async function loadDatabases() {
-      const res = await fetch(apiUrl("databases"));
-      const box = document.getElementById("databasesList");
-      if (!res.ok) {
-        box.textContent = await res.text();
-        return;
-      }
-      const databases = await res.json();
-      box.innerHTML = "";
-      (databases || []).forEach(db => {
-        const group = document.createElement("section");
-        group.className = "db-group";
-        const dbButton = document.createElement("button");
-        dbButton.className = "db-btn";
-        dbButton.setAttribute("aria-expanded", "false");
-        dbButton.innerHTML = `<span class="db-toggle">+</span> ${escapeHtml(db)}`;
-        const heading = document.createElement("div");
-        heading.className = "db-heading";
-        const addButton = document.createElement("button");
-        addButton.className = "db-add";
-        addButton.type = "button";
-        addButton.textContent = "+";
-        addButton.title = `Yeni tablo oluştur: ${db}`;
-        const tablesBox = document.createElement("div");
-        tablesBox.className = "db-tables";
-        tablesBox.hidden = true;
-        dbButton.onclick = async () => {
-          const opening = tablesBox.hidden;
-          tablesBox.hidden = !opening;
-          dbButton.setAttribute("aria-expanded", String(opening));
-          dbButton.querySelector(".db-toggle").textContent = opening ? "−" : "+";
-          if (opening && !tablesBox.childElementCount) {
-            await loadTables(db, tablesBox);
-          }
-          document.querySelectorAll(".db-btn").forEach(button => button.classList.remove("active"));
-          dbButton.classList.add("active");
-          currentDatabase = db;
-        };
-        addButton.onclick = () => openCreateTableEditor(db, tablesBox);
-        heading.append(dbButton, addButton);
-        group.append(heading, tablesBox);
-        box.appendChild(group);
-      });
-    }
-
-    async function loadTables(db, box) {
-      const res = await fetch(apiUrl("tables", { db }));
-      if (!res.ok) {
-        box.textContent = await res.text();
-        return;
-      }
-      const tables = await res.json();
-      box.innerHTML = "";
-      (tables || []).forEach(name => {
-        const btn = document.createElement("button");
-        btn.className = "tbl-btn";
-        btn.textContent = name;
-        btn.onclick = () => selectTable(name, db, btn);
-        box.appendChild(btn);
-      });
-    }
-
-    function openCreateTableEditor(db, tablesBox) {
-      currentDatabase = db;
-      document.getElementById("createTableDatabase").textContent = db;
-      document.getElementById("createTableName").value = "";
-      document.getElementById("createTableError").textContent = "";
-      createTableTarget = tablesBox;
-      const rows = document.getElementById("columnRows");
-      rows.innerHTML = "";
-      addColumnRow({ name: "id", type: "INT" });
-      addColumnRow({ type: "VARCHAR", length: 255 });
-      document.getElementById("editorView").hidden = true;
-      document.getElementById("createTableView").hidden = false;
-      document.querySelectorAll(".query-tab").forEach(button => {
-        button.classList.toggle("active", button.dataset.tab === "ALTER");
-      });
-      document.getElementById("createTableName").focus();
-    }
-
-    function closeCreateTableView() {
-      document.getElementById("createTableView").hidden = true;
-      document.getElementById("editorView").hidden = false;
-    }
-
-    function addColumnRow(initial = {}) {
-      const row = document.createElement("div");
-      row.className = "column-row";
-      row.innerHTML = `
-        <button type="button" class="move-down" title="Aşağı taşı" aria-label="Aşağı taşı">↓</button>
-        <button type="button" class="move-up" title="Yukarı taşı" aria-label="Yukarı taşı">↑</button>
-        <button type="button" class="remove-column" title="Kolonu sil" aria-label="Kolonu sil">×</button>
-        <select class="column-index-type" aria-label="İndeks türü">
-          <option value="NONE">NONE</option><option value="PRIMARY">PRIMARY</option>
-          <option value="INDEX">INDEX</option><option value="UNIQ">UNIQ</option>
-        </select>
-        <select class="column-type" aria-label="Kolon türü">
-          <option>INT</option><option>BIGINT</option><option>VARCHAR</option><option>TEXT</option>
-          <option>DATE</option><option>TIME</option><option>DATETIME</option><option>TIMESTAMP</option>
-          <option>DECIMAL</option><option>BOOLEAN</option>
-        </select>
-        <input class="column-name" type="text" placeholder="Kolon adı" value="${escapeHtml(initial.name || "")}" aria-label="Kolon adı" required>
-        <div class="column-length-cell"><input class="column-length" type="number" min="1" max="65535" placeholder="255" aria-label="Uzunluk"></div>
-        <label class="column-default-enabled"><input class="default-enabled" type="checkbox"> DEF</label>
-        <input class="default-value" type="text" placeholder="Varsayılan değer" aria-label="Varsayılan değer">`;
-      const type = row.querySelector(".column-type");
-      type.value = initial.type || "VARCHAR";
-      const length = row.querySelector(".column-length");
-      length.value = initial.length || (type.value === "VARCHAR" ? 255 : "");
-      const indexType = row.querySelector(".column-index-type");
-      indexType.value = initial.indexType || "NONE";
-      row.querySelector(".default-enabled").checked = initial.defaultEnabled === true;
-      row.querySelector(".default-value").value = initial.defaultValue || "";
-      type.onchange = () => updateColumnControls(row);
-      indexType.onchange = () => {
-        if (indexType.value === "PRIMARY") {
-          document.querySelectorAll("#columnRows .column-row").forEach(otherRow => {
-            if (otherRow !== row) {
-              const otherIndexType = otherRow.querySelector(".column-index-type");
-              if (otherIndexType.value === "PRIMARY") {
-                otherIndexType.value = "NONE";
-                updateColumnControls(otherRow);
-              }
-            }
-          });
-        }
-        updateColumnControls(row);
-      };
-      row.querySelector(".default-enabled").onchange = () => updateColumnControls(row);
-      row.querySelector(".move-up").onclick = () => {
-        const previous = row.previousElementSibling;
-        if (previous) row.parentElement.insertBefore(row, previous);
-        updateColumnOrderButtons();
-      };
-      row.querySelector(".move-down").onclick = () => {
-        const next = row.nextElementSibling;
-        if (next) row.parentElement.insertBefore(next, row);
-        updateColumnOrderButtons();
-      };
-      row.querySelector(".remove-column").onclick = () => {
-        row.remove();
-        updateColumnOrderButtons();
-      };
-      document.getElementById("columnRows").appendChild(row);
-      updateColumnControls(row);
-      updateColumnOrderButtons();
-    }
-
-    function updateColumnControls(row) {
-      const typeInput = row.querySelector(".column-type");
-      const indexType = row.querySelector(".column-index-type");
-      if (indexType.value === "PRIMARY" && typeInput.value !== "INT" && typeInput.value !== "BIGINT") {
-        typeInput.value = "INT";
-      }
-      row.querySelector(".column-length").hidden = typeInput.value !== "VARCHAR";
-
-      const enabled = row.querySelector(".default-enabled");
-      const value = row.querySelector(".default-value");
-      const isPrimary = indexType.value === "PRIMARY";
-      if (isPrimary) {
-        enabled.checked = false;
-        value.value = "";
-      }
-      enabled.disabled = isPrimary;
-      value.disabled = isPrimary || !enabled.checked;
-      if (enabled.checked && !value.value) {
-        const defaults = {
-          DATE: "CURRENT_DATE",
-          TIME: "CURRENT_TIME",
-          DATETIME: "NOW()",
-          TIMESTAMP: "NOW()"
-        };
-        value.value = defaults[typeInput.value] || "";
-      }
-      if (["DATE", "TIME", "DATETIME", "TIMESTAMP"].includes(typeInput.value)) {
-        value.placeholder = "CURRENT_TIME / NOW()";
-      } else {
-        value.placeholder = "Varsayılan değer";
-      }
-    }
-
-    function updateColumnOrderButtons() {
-      const rows = [...document.querySelectorAll("#columnRows .column-row")];
-      rows.forEach((row, index) => {
-        row.querySelector(".move-up").disabled = index === 0;
-        row.querySelector(".move-down").disabled = index === rows.length - 1;
-      });
-    }
-
-    async function createTable() {
-      const error = document.getElementById("createTableError");
-      const tableName = document.getElementById("createTableName");
-      if (!tableName.reportValidity()) return;
-      const rows = [...document.querySelectorAll("#columnRows .column-row")];
-      for (const row of rows) {
-        if (!row.querySelector(".column-name").reportValidity()) return;
-      }
-      const db = currentDatabase;
-      const columns = rows.map(row => ({
-        name: row.querySelector(".column-name").value.trim(),
-        type: row.querySelector(".column-type").value,
-        length: Number(row.querySelector(".column-length").value) || 0,
-        nullable: true,
-        index_type: row.querySelector(".column-index-type").value,
-        default_enabled: row.querySelector(".default-enabled").checked,
-        default_value: row.querySelector(".default-value").value
-      }));
-      error.textContent = "Oluşturuluyor...";
-      let res;
-      try {
-        res = await fetch(apiUrl("tables", { db }), {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            name: tableName.value.trim(),
-            columns
-          })
-        });
-      } catch (err) {
-        error.textContent = `İstek gönderilemedi: ${err.message}`;
-        return;
-      }
-      if (!res.ok) {
-        error.textContent = await res.text();
-        return;
-      }
-      const tablesBox = createTableTarget;
-      closeCreateTableView();
-      if (tablesBox) await loadTables(db, tablesBox);
-    }
-
-    function selectTable(name, db, btnEl) {
-      closeCreateTableView();
-      currentTable = name;
-      currentDatabase = db;
-      document.querySelectorAll(".tbl-btn").forEach(b => b.classList.remove("active"));
-      if (btnEl) btnEl.classList.add("active");
-      document.getElementById("currentTableTitle").textContent = name;
-      document.getElementById("tableActions").style.display = "flex";
-      document.getElementById("sqlInput").value = `SELECT * FROM ${qualifiedTable()} LIMIT 100;`;
-      loadRows(name);
-    }
-
-    async function loadRows(name) {
-      const msg = document.getElementById("tableMessage");
-      msg.className = "status";
-      msg.textContent = "Yükleniyor...";
-      const res = await fetch(apiUrl("rows", { db: currentDatabase, table: name }));
-      if (!res.ok) {
-        msg.className = "error";
-        msg.textContent = await res.text();
-        return;
-      }
-      const data = await res.json();
-      currentColumns = data.columns || [];
-      currentRows = data.rows || [];
-      msg.textContent = `${currentRows.length} satır gösteriliyor.`;
-      renderDataTable();
-    }
-
-    function renderDataTable() {
-      const tbl = document.getElementById("dataTable");
-      if (!currentColumns.length) {
-        tbl.innerHTML = "<tr><td>Veri yok</td></tr>";
-        return;
-      }
-      let html = "<thead><tr><th>İşlem</th>" + currentColumns.map(c => `<th>${escapeHtml(c)}</th>`).join("") + "</tr></thead><tbody>";
-      currentRows.forEach((row, idx) => {
-        const idVal = row.id ?? row.ID ?? null;
-        html += "<tr>";
-        html += `<td class="row-actions">`;
-        if (idVal !== null) {
-          html += `<button class="secondary sm" onclick="openEditModal(${idx})">Düzenle</button>`;
-          html += `<button class="danger sm" onclick="deleteRow('${escapeHtml(String(idVal))}')">Sil</button>`;
-        } else {
-          html += `<span class="status">id yok</span>`;
-        }
-        html += `</td>`;
-        currentColumns.forEach(c => {
-          const val = row[c] === null || row[c] === undefined ? "NULL" : String(row[c]);
-          html += `<td title="${escapeHtml(val)}">${escapeHtml(val)}</td>`;
-        });
-        html += "</tr>";
-      });
-      html += "</tbody>";
-      tbl.innerHTML = html;
-    }
-
-    function openInsertModal() {
-      modalMode = "insert";
-      editingRowId = null;
-      document.getElementById("modalTitle").textContent = `${currentTable} — Yeni Satır`;
-      const template = {};
-      currentColumns.forEach(c => {
-        if (c.toLowerCase() !== "id") template[c] = "";
-      });
-      document.getElementById("modalJson").value = JSON.stringify(template, null, 2);
-      document.getElementById("rowDialog").showModal();
-    }
-
-    function openEditModal(idx) {
-      modalMode = "update";
-      const row = currentRows[idx];
-      editingRowId = row.id ?? row.ID;
-      document.getElementById("modalTitle").textContent = `${currentTable} — Satır Düzenle (id=${editingRowId})`;
-      const copy = { ...row };
-      delete copy.id;
-      delete copy.ID;
-      document.getElementById("modalJson").value = JSON.stringify(copy, null, 2);
-      document.getElementById("rowDialog").showModal();
-    }
-
-    async function saveModalRow(e) {
-      e.preventDefault();
-      let parsed;
-      try {
-        parsed = JSON.parse(document.getElementById("modalJson").value);
-      } catch (err) {
-        alert("Geçersiz JSON: " + err.message);
-        return;
-      }
-
-      const url = apiUrl("rows", {
-        db: currentDatabase,
-        table: currentTable,
-        ...(modalMode === "update" ? { id: editingRowId } : {})
-      });
-      const method = modalMode === "insert" ? "POST" : "PATCH";
-
-      const res = await fetch(url, {
-        method,
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(parsed)
-      });
-      if (!res.ok) {
-        alert("Hata: " + await res.text());
-        return;
-      }
-      document.getElementById("rowDialog").close();
-      loadRows(currentTable);
-    }
-
-    async function deleteRow(id) {
-      if (!confirm(`id=${id} kaydını silmek istediğinize emin misiniz?`)) return;
-      const res = await fetch(apiUrl("rows", { db: currentDatabase, table: currentTable, id }), {
-        method: "DELETE"
-      });
-      if (!res.ok) {
-        alert("Silme hatası: " + await res.text());
-        return;
-      }
-      loadRows(currentTable);
-    }
-
-    async function runSQL() {
-      const sql = document.getElementById("sqlInput").value.trim();
-      const msg = document.getElementById("sqlMessage");
-      const wrap = document.getElementById("sqlResultWrap");
-      const tbl = document.getElementById("sqlResultTable");
-      if (!sql) return;
-
-      msg.className = "status";
-      msg.textContent = "Çalıştırılıyor...";
-      wrap.style.display = "none";
-
-      const res = await fetch(apiUrl("query"), {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ db: currentDatabase, sql })
-      });
-      if (!res.ok) {
-        msg.className = "error";
-        msg.textContent = await res.text();
-        return;
-      }
-
-      const data = await res.json();
-      if (data.type === "exec") {
-        msg.className = "status";
-        msg.textContent = `Başarılı. Etkilenen satır: ${data.rows_affected}, Son ID: ${data.last_insert_id}`;
-        if (currentTable) loadRows(currentTable);
-        return;
-      }
-
-      msg.className = "status";
-      msg.textContent = `${data.rows_returned} satır döndü.`;
-      const cols = data.columns || [];
-      const rows = data.rows || [];
-      if (!cols.length) return;
-
-      let html = "<thead><tr>" + cols.map(c => `<th>${escapeHtml(c)}</th>`).join("") + "</tr></thead><tbody>";
-      rows.forEach(r => {
-        html += "<tr>" + cols.map(c => {
-          const v = r[c] === null || r[c] === undefined ? "NULL" : String(r[c]);
-          return `<td title="${escapeHtml(v)}">${escapeHtml(v)}</td>`;
-        }).join("") + "</tr>";
-      });
-      html += "</tbody>";
-      tbl.innerHTML = html;
-      wrap.style.display = "block";
-    }
-
-    function qualifiedTable() {
-      const table = `\`${currentTable}\``;
-      return currentDatabase ? `\`${currentDatabase}\`.${table}` : table;
-    }
-
-    function selectQueryTab(tab) {
-      closeCreateTableView();
-      document.querySelectorAll(".query-tab").forEach(button => {
-        button.classList.toggle("active", button.dataset.tab === tab);
-      });
-      if (tab === "SQL") {
-        document.getElementById("sqlInput").focus();
-        return;
-      }
-      if (!currentTable) {
-        document.getElementById("sqlInput").focus();
-        return;
-      }
-
-      const table = qualifiedTable();
-      const input = document.getElementById("sqlInput");
-      if (tab === "SELECT") {
-        input.value = `SELECT * FROM ${table} LIMIT 100;`;
-      } else if (tab === "INSERT") {
-        const columns = currentColumns.filter(column => column.toLowerCase() !== "id");
-        input.value = columns.length
-          ? `INSERT INTO ${table} (${columns.map(column => `\`${column}\``).join(", ")}) VALUES (${columns.map(() => "''").join(", ")});`
-          : `INSERT INTO ${table} (...) VALUES (...);`;
-      } else if (tab === "ALTER") {
-        input.value = `ALTER TABLE ${table} ADD COLUMN column_name VARCHAR(255);`;
-      }
-      input.focus();
-    }
-
-    function escapeHtml(s) {
-      return s
-        .replaceAll("&", "&amp;")
-        .replaceAll("<", "&lt;")
-        .replaceAll(">", "&gt;")
-        .replaceAll('"', "&quot;");
-    }
-
-    document.getElementById("sqlInput").addEventListener("keydown", e => {
-      if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
-        e.preventDefault();
-        runSQL();
-      }
-    });
-
-    loadDatabases();
-  </script>
+    <div space>
+      <nav flex-cx style="gap:0px;">
+        <div hover wadding size width-unset onclick="Modal.WriteSQL()">SQL</div>
+        <div hover wadding size width-unset onclick="Modal.ShowSQLLogs()">LOG</div>
+        <div hover wadding size width-unset>IMPORT</div>
+      </nav>
+    </div>
+  </div>
+  <div id="left" scroll-none style="background:#0001;overflow-y: auto;overflow-x: hidden;">SOL MENÜ</div>
+  <div id="content">İÇERİK</div>
 </body>
 </html>

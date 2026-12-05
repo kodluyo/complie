@@ -4,16 +4,17 @@ set -euo pipefail
 print_usage() {
   cat <<'EOF'
 USAGE:
-  merger path=<kaynak_dizin> [ext="js,ts" | *] [goal=<hedef_dosya>] [head="<on_ek> 0 <son_ek>"]
+  merger path=<kaynak_dizin> [ext="js,ts" | *] [goal=<hedef_dosya>] [head="<on_ek> 0 <son_ek>"] [up=1]
 
 PARAMETERS:
-  path   Kaynak klasor yolu (zorunlu)
+  path   Kaynak klasor yolu (zorunlu, alt klasorler dahil taranir)
   ext    Virgulle ayrilmis dosya uzantilari (or. "js,ts") veya "*" (varsayilan: *)
   goal   Cikti dosyasinin yolu/adi (varsayilan: merged)
   head   Her dosyanin basina eklenecek baslik sablonu; "0" gecen yerler dosya yoluyla degistirilir
+  up     1 verilirse degisiklikleri izler ve goal dosyasini gunceller (varsayilan: 0)
 
 EXAMPLE:
-  merger path=/app/source ext="js,ts" goal=/app/build.js head="//- 0 -//"
+  merger path=/app/source ext="js,ts" goal=/app/build.js head="//- 0 -//" up=1
 EOF
 }
 
@@ -31,6 +32,7 @@ src_path=""
 ext_param="*"
 goal_param="merged"
 head_param=""
+up_param="0"
 
 for arg in "$@"; do
   case "$arg" in
@@ -45,6 +47,9 @@ for arg in "$@"; do
       ;;
     head=*)
       head_param="$(strip_quotes "${arg#head=}")"
+      ;;
+    up=*)
+      up_param="$(strip_quotes "${arg#up=}")"
       ;;
   esac
 done
@@ -73,9 +78,6 @@ mkdir -p "$goal_dir"
 goal_abs_dir="$(cd "$goal_dir" && pwd)"
 goal_abs_path="$goal_abs_dir/$(basename "$goal_param")"
 
-# Hedef dosyayi bosaltarak olustur
-: > "$goal_param"
-
 # Uzanti filtresi olustur
 find_expr=()
 if [[ -n "$ext_param" && "$ext_param" != "*" ]]; then
@@ -96,29 +98,104 @@ if [[ -n "$ext_param" && "$ext_param" != "*" ]]; then
   fi
 fi
 
-while IFS= read -r -d '' file; do
-  file_abs_dir="$(cd "$(dirname "$file")" && pwd)"
-  file_abs_path="$file_abs_dir/$(basename "$file")"
+# Kaynak dizin ve tum alt klasorlerindeki uyumlu dosyalari sirali listele
+# Kaynak dizin ve tum alt klasorlerindeki uyumlu dosyalari:
+# once klasor yoluna gore alfabetik, sonra kendi icindeki dosyalara gore alfabetik sirala
+collect_files() {
+  local file file_abs_dir file_abs_path rel_file dir_part base_part
+  local -a find_cmd=(find "$src_path" -type f)
 
-  if [[ "$file_abs_path" == "$goal_abs_path" ]]; then
-    continue
+  if [[ ${#find_expr[@]} -gt 0 ]]; then
+    find_cmd+=("${find_expr[@]}")
   fi
+  find_cmd+=(-print0)
 
-  if [[ "$src_path" == "/" ]]; then
-    rel_path="${file#/}"
-  else
-    rel_path="${file#"$src_path"/}"
-  fi
+  while IFS= read -r -d '' file; do
+    file_abs_dir="$(cd "$(dirname "$file")" 2>/dev/null && pwd)" || continue
+    file_abs_path="$file_abs_dir/$(basename "$file")"
+    [[ "$file_abs_path" == "$goal_abs_path" ]] && continue
 
-  if [[ -n "$head_param" ]]; then
-    if [[ "$head_param" == *0* ]]; then
-      header_line="${head_param//0/$rel_path}"
+    if [[ "$src_path" == "/" ]]; then
+      rel_file="${file#/}"
     else
-      header_line="${head_param} ${rel_path}"
+      rel_file="${file#"$src_path"/}"
     fi
-    printf '%s\n' "$header_line" >> "$goal_param"
-  fi
 
-  cat "$file" >> "$goal_param"
-  printf '\n' >> "$goal_param"
-done < <(find "$src_path" -type f "${find_expr[@]}" -print0 | LC_ALL=C sort -z)
+    if [[ "$rel_file" == */* ]]; then
+      dir_part="${rel_file%/*}"
+      base_part="${rel_file##*/}"
+    else
+      dir_part=""
+      base_part="$rel_file"
+    fi
+
+    # Siralama anahtari: <klasor_yolu>\t<dosya_adi>\t<tam_yol>
+    printf '%s\t%s\t%s\n' "$dir_part" "$base_part" "$file"
+  done < <("${find_cmd[@]}" 2>/dev/null) \
+    | LC_ALL=C sort -t $'\t' -k1,1 -k2,2 \
+    | cut -f3-
+}
+
+# Uyumlu toplam dosya sayisini dondurur
+count_matched_files() {
+  local count
+  count="$(collect_files | awk 'NF { c++ } END { print c + 0 }')"
+  printf '%s' "$count"
+}
+
+# Dosya yolu + icerik saglamasi (cksum) anlik goruntusu
+snapshot_state() {
+  local file sum
+  while IFS= read -r file; do
+    [[ -f "$file" ]] || continue
+    sum="$(cksum < "$file" 2>/dev/null | awk '{print $1":"$2}' || true)"
+    printf '%s\t%s\n' "$file" "$sum"
+  done < <(collect_files)
+}
+
+# Hedef dosyayi (goal) olustur / guncelle ve uyumlu toplam dosya sayisiyla mesaj bas
+run_merge() {
+  : > "$goal_param"
+
+  local file rel_path header_line total_count
+  while IFS= read -r file; do
+    if [[ "$src_path" == "/" ]]; then
+      rel_path="${file#/}"
+    else
+      rel_path="${file#"$src_path"/}"
+    fi
+
+    if [[ -n "$head_param" ]]; then
+      if [[ "$head_param" == *0* ]]; then
+        header_line="${head_param//0/$rel_path}"
+      else
+        header_line="${head_param} ${rel_path}"
+      fi
+      printf '%s\n' "$header_line" >> "$goal_param"
+    fi
+
+    cat "$file" >> "$goal_param"
+    printf '\n' >> "$goal_param"
+  done < <(collect_files)
+
+  total_count="$(count_matched_files)"
+  echo "[+] goal updated, (${total_count} file added)"
+}
+
+# Ilk calistirmada goal dosyasini olustur ve uyumlu dosya sayisini raporla
+run_merge
+
+if [[ "$up_param" == "1" ]]; then
+  prev_state="$(snapshot_state)"
+  echo "[+] listening ${src_path}"
+
+  while true; do
+    sleep 1
+
+    curr_state="$(snapshot_state)"
+    if [[ "$curr_state" != "$prev_state" ]]; then
+      run_merge
+      prev_state="$curr_state"
+    fi
+  done
+fi
