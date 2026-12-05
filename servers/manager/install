@@ -1,6 +1,7 @@
 #!/bin/bash
 if [ ! -e /complie/go ]; then
     sudo /complie/install/golang
+    sudo /complie/install/mariadb
 fi
 sudo /complie/install/baraj
 sudo /complie/install/explorer
