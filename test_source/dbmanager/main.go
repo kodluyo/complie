@@ -84,6 +84,9 @@ func (h *DBEditor) RunSQL(w http.ResponseWriter, r *http.Request) {
 	fields := strings.Fields(sqlText)
 	firstWord := strings.ToUpper(fields[0])
 	isReadQuery := firstWord == "SELECT" || firstWord == "SHOW" || firstWord == "WITH" || firstWord == "DESCRIBE" || firstWord == "EXPLAIN" || firstWord == "PRAGMA"
+	if isDataMutationSQL(sqlText) {
+		logDataMutation(req.DB, sqlText)
+	}
 
 	if isReadQuery {
 		rows, err := conn.QueryContext(r.Context(), sqlText)
