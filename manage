@@ -32,7 +32,7 @@ parse_port() {
     local port="${BASH_REMATCH[1]}"
     if (( port >= 1 && port <= 65535 )); then
       echo "$port"
-      return 0
+      return
     fi
   fi
   echo "Hata: Geçersiz port parametresi ('$arg'). Beklenen biçim: port=80" >&2
@@ -42,11 +42,8 @@ parse_port() {
 parse_sock() {
   local arg="${1:-}"
   if [[ "$arg" =~ ^sock=(.+)$ ]]; then
-    local sock_path="${BASH_REMATCH[1]}"
-    if [[ -n "$sock_path" ]]; then
-      echo "$sock_path"
-      return 0
-    fi
+    echo "${BASH_REMATCH[1]}"
+    return
   fi
   echo "Hata: Geçersiz sock parametresi ('$arg'). Beklenen biçim: sock=/app/.socket/example.sock" >&2
   exit 1
@@ -69,7 +66,7 @@ parse_proto() {
 run_priv() {
   if (( EUID == 0 )); then
     "$@"
-    return $?
+    return
   fi
 
   if ! command -v sudo >/dev/null 2>&1; then
@@ -188,7 +185,8 @@ cmd_info() {
     return 1
   fi
 
-  echo "$target_desc kullanan PID(ler): $(echo "$pids" | tr '\n' ' ')"
+  local pids_display="${pids//$'\n'/ }"
+  echo "$target_desc kullanan PID(ler): $pids_display"
   for pid in $pids; do
     if [[ ! "$pid" =~ ^[0-9]+$ ]] || (( pid <= 1 )); then
       continue
@@ -209,27 +207,27 @@ cmd_opened() {
 
   local port_rows=""
   local socket_rows=""
+  local ss_args=()
+  local list_label=""
   if [[ "$filter" != "unix" ]]; then
     case "$filter" in
       all)
-        if ! port_rows=$(run_priv ss -H -tanup); then
-          echo "Hata: Açık portlar 'ss' ile listelenemedi." >&2
-          return 1
-        fi
+        ss_args=(-tanup)
+        list_label="Açık portlar"
         ;;
       tcp)
-        if ! port_rows=$(run_priv ss -H -tanp); then
-          echo "Hata: TCP bağlantıları 'ss' ile listelenemedi." >&2
-          return 1
-        fi
+        ss_args=(-tanp)
+        list_label="TCP bağlantıları"
         ;;
       udp)
-        if ! port_rows=$(run_priv ss -H -uanp); then
-          echo "Hata: UDP bağlantıları 'ss' ile listelenemedi." >&2
-          return 1
-        fi
+        ss_args=(-uanp)
+        list_label="UDP bağlantıları"
         ;;
     esac
+    if ! port_rows=$(run_priv ss -H "${ss_args[@]}"); then
+      echo "Hata: $list_label 'ss' ile listelenemedi." >&2
+      return 1
+    fi
   fi
   if [[ "$filter" == "all" || "$filter" == "unix" ]]; then
     if ! socket_rows=$(run_priv ss -H -xap); then
@@ -238,8 +236,8 @@ cmd_opened() {
     fi
   fi
 
-  printf '%-40s | %-10s | %s\n' "PORT, SOCKET" "PID" "PATH"
-  local kind rows endpoint pid path
+  printf '%-14s | %-6s | %-40s | %-10s | %s\n' "ROTA" "PORT" "SOCKET,PORT" "PID" "PATH"
+  local kind rows formatted_rows all_rows=""
   for kind in port socket; do
     if [[ "$kind" == "port" ]]; then
       [[ "$filter" == "unix" ]] && continue
@@ -249,44 +247,86 @@ cmd_opened() {
       rows="$socket_rows"
     fi
 
-    while IFS=$'\t' read -r endpoint pid; do
-      [[ -z "$endpoint" ]] && continue
-      path="-"
-      if [[ "$pid" =~ ^[0-9]+$ ]]; then
-        path=$(run_priv readlink "/proc/$pid/exe" 2>/dev/null || true)
-        [[ -z "$path" ]] && path="[unavailable]"
-      else
-        pid="-"
-      fi
-      printf '%-40s | %-10s | %s\n' "$endpoint" "$pid" "$path"
-    done < <(
+    formatted_rows=$(
       printf '%s\n' "$rows" | awk -v kind="$kind" '
         {
           if (kind == "port") {
             if ($1 ~ /^(tcp|udp|raw|dccp|sctp|mptcp)[0-9]*$/) {
-              endpoint = "PORT " $1 " " $2 " " $5
+              state = $2
+              addr = $5
+              endpoint_prefix = $1 " "
             } else {
-              endpoint = "PORT " $1 " " $4
+              state = $1
+              addr = $4
+              endpoint_prefix = ""
             }
+            n = split(addr, parts, ":")
+            port_value = parts[n]
+            sub(/:[^:]*$/, "", addr)
+            endpoint = endpoint_prefix addr
           } else {
-            endpoint = "SOCKET " $5
+            port_value = "SOCKET"
+            if ($1 ~ /^u_/) {
+              state = $2
+              addr = $5
+            } else {
+              state = $1
+              addr = $4
+            }
+            endpoint = addr
+          }
+
+          route = state
+          if (state == "LISTEN") {
+            route = "LISTEN <-"
+          } else if (state == "ESTAB") {
+            route = "ESTAB ->"
           }
 
           processes = $0
           found = 0
           while (match(processes, /pid=[0-9]+/)) {
             pid = substr(processes, RSTART + 4, RLENGTH - 4)
-            print endpoint "\t" pid
+            print route "\t" port_value "\t" endpoint "\t" pid
             processes = substr(processes, RSTART + RLENGTH)
             found = 1
           }
           if (!found) {
-            print endpoint "\t-"
+            print route "\t" port_value "\t" endpoint "\t-"
           }
         }
       '
     )
+    if [[ -n "$formatted_rows" ]]; then
+      all_rows+="${formatted_rows}"$'\n'
+    fi
   done
+
+  local route endpoint pid path
+  while IFS=$'\t' read -r route port_value endpoint pid; do
+    [[ -z "$endpoint" ]] && continue
+    path="-"
+    if [[ "$pid" =~ ^[0-9]+$ ]]; then
+      path=$(run_priv readlink "/proc/$pid/exe" 2>/dev/null || true)
+      [[ -z "$path" ]] && path="[unavailable]"
+    else
+      pid="-"
+    fi
+    printf '%-14s | %-6s | %-40s | %-10s | %s\n' "$route" "$port_value" "$endpoint" "$pid" "$path"
+  done < <(
+    printf '%s' "$all_rows" \
+      | awk -F '\t' 'BEGIN { OFS = "\t" } {
+          rank = 2
+          if ($1 == "ESTAB ->") {
+            rank = 0
+          } else if ($1 == "LISTEN <-") {
+            rank = 1
+          }
+          print rank, NR, $0
+        }' \
+      | sort -t $'\t' -k1,1n -k2,2n \
+      | cut -f3-
+  )
 }
 
 cmd_reload() {
@@ -485,7 +525,7 @@ main() {
   if [[ "$subcommand" == "create" ]]; then
     shift
     cmd_create "$@"
-    return $?
+    return
   fi
 
   if [[ "$subcommand" == "opened" || "$subcommand" == opened=* ]]; then
@@ -504,7 +544,7 @@ main() {
         ;;
     esac
     cmd_opened "$opened_filter"
-    return $?
+    return
   fi
 
   if (( $# < 2 )); then
