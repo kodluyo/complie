@@ -380,3 +380,5 @@ Modal.ImportTables = function(){
     }
   };
 };
+
+window.Modal = Modal;
