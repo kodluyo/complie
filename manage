@@ -3,25 +3,24 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Kullanım:
-  manage info port=<PORT> [proto=all|tcp|udp]
-  manage info sock=<SOCKET_PATH>
-  manage opened[=all|tcp|udp|unix]
-  manage reload port=<PORT> [proto=all|tcp|udp]
-  manage reload sock=<SOCKET_PATH>
-  manage kill port=<PORT> [proto=all|tcp|udp]
-  manage kill sock=<SOCKET_PATH> [--remove-sock]
-  manage create name=<SERVICE_NAME> cmd=<COMMAND> [ARGS...] [workdir=<DIR>]
-
 Örnekler:
-  manage info port=80
-  manage info port=53 proto=udp
-  manage info sock=/app/.socket/example.sock
+  manage info=80
+  manage info=/app/.socket/example.sock
   manage opened=tcp
   manage reload port=80
   manage reload sock=/app/.socket/example.sock
-  manage kill sock=/app/.socket/example.sock --remove-sock
+  manage kill=80
+  manage kill=/app/.socket/example.sock
   manage create name=explorer cmd=/app/compile/explorer --port 80 workdir=/app/compile
+
+Kullanım:
+  manage info=<PORT|SOCKET_PATH>
+  manage opened[=all|tcp|udp|unix]
+  manage reload port=<PORT>
+  manage reload sock=<SOCKET_PATH>
+  manage kill=<PORT|SOCKET_PATH>
+  manage create name=<SERVICE_NAME> cmd=<COMMAND> [ARGS...] [workdir=<DIR>]
+
 EOF
   exit 1
 }
@@ -547,11 +546,27 @@ main() {
     return
   fi
 
-  if (( $# < 2 )); then
-    usage
+  local operation="$subcommand"
+  local target_arg=""
+  local new_style=0
+  if [[ "$subcommand" == info=* || "$subcommand" == kill=* ]]; then
+    if (( $# != 1 )); then
+      usage
+    fi
+    operation="${subcommand%%=*}"
+    target_arg="${subcommand#*=}"
+    if [[ -z "$target_arg" ]]; then
+      echo "Hata: '$operation' için port numarası veya socket yolu gereklidir." >&2
+      usage
+    fi
+    new_style=1
+  else
+    if (( $# < 2 )); then
+      usage
+    fi
+    target_arg="$2"
   fi
 
-  local target_arg="$2"
   local target_desc=""
   local pids=""
   local sock_path=""
@@ -561,12 +576,19 @@ main() {
     port=*)
       local port proto
       port=$(parse_port "$target_arg")
-      proto=$(parse_proto "${3:-proto=all}")
+      proto="all"
+      if (( $# == 3 )); then
+        proto=$(parse_proto "$3")
+      fi
       if (( $# > 3 )); then
         echo "Hata: 'port=' için beklenmeyen ek argümanlar." >&2
         usage
       fi
-      target_desc="Port $port ($proto)"
+      if [[ "$operation" == "reload" && "$proto" == "all" ]]; then
+        target_desc="Port $port (TCP/UDP otomatik)"
+      else
+        target_desc="Port $port ($proto)"
+      fi
       pids=$(get_pids_by_port "$port" "$proto")
       ;;
     sock=*)
@@ -587,12 +609,25 @@ main() {
       pids=$(get_pids_by_sock "$sock_path")
       ;;
     *)
-      echo "Hata: Geçersiz hedef parametresi ('$target_arg'). Beklenen: port=<PORT> veya sock=<YOL>" >&2
-      usage
+      if (( new_style )); then
+        if [[ "$target_arg" =~ ^[0-9]+$ ]]; then
+          local port
+          port=$(parse_port "port=$target_arg")
+          target_desc="Port $port (all)"
+          pids=$(get_pids_by_port "$port" all)
+        else
+          sock_path=$(parse_sock "sock=$target_arg")
+          target_desc="Socket $sock_path"
+          pids=$(get_pids_by_sock "$sock_path")
+        fi
+      else
+        echo "Hata: Geçersiz hedef parametresi ('$target_arg'). Beklenen: port=<PORT> veya sock=<YOL>" >&2
+        usage
+      fi
       ;;
   esac
 
-  case "$subcommand" in
+  case "$operation" in
     info)
       cmd_info "$target_desc" "$pids"
       ;;
