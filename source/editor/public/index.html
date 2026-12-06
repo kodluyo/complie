@@ -40,7 +40,15 @@
       cursor:pointer;
       border-radius:.2em;
     }
-    .FileEditor-TreeView-Title[type=dir] .space{
+    .FileEditor-TreeView-Entry{
+      display:flex;
+      align-items:center;
+      flex:1;
+      min-width:0;
+      gap:.25em;
+      border-radius:.2em;
+    }
+    .FileEditor-TreeView-Title[type=dir] .FileEditor-TreeView-Entry{
       cursor:pointer;
     }
     .FileEditor-Sync-Status{
@@ -85,7 +93,7 @@
     #Panel-Functions-Panel[hidden]{
       display:none !important;
     }
-    .FileEditor-TreeView-Title-Icon:hover{
+    .FileEditor-TreeView-Entry:hover{
       background:#8884;
     }
     .FileEditor-TreeView-Title-Icon svg{
@@ -1628,10 +1636,12 @@
 
       let title = document.createElement("div")
       title.classList.add("flex-x","center","FileEditor-TreeView-Title")
-      //if(data.type=="file") title.classList.add("hover")
       title.setAttribute("type",data.type)
       title.setAttribute("path",data.path)
       title.setAttribute("ext",data.path.split(".").pop())
+
+      let entry = document.createElement("div")
+      entry.classList.add("flex-x","center","FileEditor-TreeView-Entry")
       
       let icon = document.createElement("div")
       icon.classList.add("FileEditor-TreeView-Title-Icon")
@@ -1640,13 +1650,13 @@
       }else{
         icon.appendChild(FileEditor.TreeView.Icons.file.cloneNode(true))
       }
-      title.appendChild(icon)
+      entry.appendChild(icon)
       
       let text   = document.createElement("div")
       text.classList.add("space")
-      if(data.type=="file" || data.type=="dir") text.classList.add("hover")
       text.textContent = data.name
-      title.appendChild(text)
+      entry.appendChild(text)
+      title.appendChild(entry)
 
       let more = document.createElement("div")
       more.appendChild(FileEditor.TreeView.Icons.more.cloneNode(true))
@@ -1677,7 +1687,7 @@
           }
         }
         icon.onclick = toggleFolder
-        text.onclick = toggleFolder
+        entry.onclick = toggleFolder
       }
       parent.appendChild(title)
       parent.appendChild(children)
@@ -2044,13 +2054,12 @@ FileEditor.createIframe = function(parent){
 
 const Helper = {Go:{}}
 
-Helper.Hints = function(codes){
+Helper.Directives = function(codes,pattern){
   let response = [];
   for(let path in codes){
-    let code  = codes[path]
-    let lines = code.split("\n");
+    let lines = codes[path].split(/\r\n?|\n/);
     lines.forEach((statement,line) => {
-      let match = statement.match(/\s*\/\/\@(.*)/);
+      let match = statement.match(pattern);
       if (match) {
         response.push({title:match[1].trim(),path,line:line+1});
       }
@@ -2059,35 +2068,17 @@ Helper.Hints = function(codes){
   return response;
 }
 
+Helper.Hints = function(codes){
+  return Helper.Directives(codes,/^\s*\/\/@(.*)$/);
+}
+
 Helper.Hacks = function(codes){
-  let response = [];
-  for(let path in codes){
-    let code  = codes[path]
-    let lines = code.split("\n");
-    lines.forEach((statement,line) => {
-      let match = statement.match(/\s*\/\/\!(.*)/);
-      if (match) {
-        response.push({title:match[1].trim(),path,line:parseInt(line+1)});
-      }
-    });
-  }
-  return response;
+  return Helper.Directives(codes,/^\s*\/\/!(.*)$/);
 }
 
 
 Helper.Tasks = function(codes){
-  let response = [];
-  for(let path in codes){
-    let code  = codes[path]
-    let lines = code.split("\n");
-    lines.forEach((statement,line) => {
-      let match = statement.match(/\s*\/\/\-(.*)/);
-      if (match) {
-        response.push({title:match[1].trim(),path,line:line+1});
-      }
-    });
-  }
-  return response;
+  return Helper.Directives(codes,/^\s*\/\/-(.*)$/);
 }
 
 
