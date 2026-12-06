@@ -5,9 +5,15 @@
 <title>KodluyoEditor</title>
 <header>
   <img src="https://kodluyo.com/app/source/images/kodluyo.com.svg" style="width:1.5em;height:1.5em;">
-  <div title="">KodluyoEditor</div>
-  <button id="FileEditor-Open" type="button" class="FileEditor-OpenButton">Open</button>
+  <div title="">Kodluyo Editor</div>
+  <button id="FileEditor-Open" type="button" class="FileEditor-OpenButton">⌂ Open</button>
   <div class="space"></div>
+  <div class="FileEditor-Header-Sync-Log">
+    <span>⟳ Sync log</span>
+    <button id="FileEditor-Sync-Status" class="FileEditor-Sync-Status" type="button" aria-label="Open sync log or conflict details" aria-live="polite" title="Click to view unresolved conflicts">Not syncing</button>
+  </div>
+  <button id="FileEditor-Sync-Button" class="FileEditor-OpenButton" type="button" title="Choose a local folder and start syncing">⇅ Sync</button>
+  <button id="FileEditor-Toggle-Functions" class="FileEditor-OpenButton" type="button" title="Show or hide Functions" aria-label="Toggle Functions panel" aria-controls="Panel-Functions-Panel" aria-expanded="true">ƒ Functions</button>
   
 
   <style>
@@ -39,6 +45,33 @@
     }
     .FileEditor-TreeView-Title[type=dir] .space{
       cursor:pointer;
+    }
+    .FileEditor-Header-Sync-Log{
+      display:flex;
+      align-items:center;
+      gap:.35em;
+      min-width:0;
+      max-width:36vw;
+    }
+    .FileEditor-Sync-Status{
+      min-width:0;
+      padding:0;
+      border:0;
+      color:inherit;
+      background:transparent;
+      font:inherit;
+      text-align:left;
+      overflow:hidden;
+      opacity:.8;
+      text-overflow:ellipsis;
+      white-space:nowrap;
+      cursor:pointer;
+    }
+    .FileEditor-Sync-Status:hover{
+      text-decoration:underline;
+    }
+    #Panel-Functions-Panel[hidden]{
+      display:none !important;
     }
     .FileEditor-TreeView-Title-Icon:hover{
       background:#8884;
@@ -179,6 +212,137 @@
       width:100%;
       text-align:left;
     }
+    .FileEditor-FolderPicker-Loading{
+      text-align:center;
+      letter-spacing:.35em;
+      cursor:wait;
+      animation:FileEditor-FolderPicker-Pulse 1s ease-in-out infinite;
+    }
+    .FileEditor-FolderPicker-Loading:disabled{
+      opacity:1;
+    }
+    @keyframes FileEditor-FolderPicker-Pulse{
+      0%,100%{opacity:.35}
+      50%{opacity:1}
+    }
+    .FileEditor-Sync-Conflict-Dialog{
+      box-sizing:border-box;
+      width:min(72rem,calc(100vw - 2rem));
+      max-height:80vh;
+      overflow:auto;
+      padding:1.2em;
+      border:1px solid #666;
+      border-radius:.4em;
+      color:#ddd;
+      background:#252526;
+      box-shadow:0 8px 28px #0009;
+      font:inherit;
+    }
+    .FileEditor-Sync-Conflict-Dialog::backdrop{
+      background:#0009;
+    }
+    .FileEditor-Sync-Conflict-Table-Wrapper{
+      max-height:45vh;
+      overflow:auto;
+    }
+    .FileEditor-Sync-Conflict-Table{
+      width:100%;
+      border-collapse:collapse;
+      text-align:left;
+    }
+    .FileEditor-Sync-Conflict-Table th,
+    .FileEditor-Sync-Conflict-Table td{
+      padding:.45em;
+      border-bottom:1px solid #555;
+      white-space:nowrap;
+    }
+    .FileEditor-Sync-Conflict-Table td:first-child{
+      max-width:32vw;
+      overflow:hidden;
+      text-overflow:ellipsis;
+    }
+    .FileEditor-Sync-Conflict-Path{
+      padding:0;
+      border:0;
+      color:#8cc8ff;
+      background:transparent;
+      font:inherit;
+      text-align:left;
+      text-decoration:underline;
+      cursor:pointer;
+    }
+    .FileEditor-Sync-Conflict-Action{
+      min-width:2.2em;
+      padding:.25em;
+      border:0;
+      border-radius:.2em;
+      color:inherit;
+      background:transparent;
+      font:inherit;
+      cursor:pointer;
+    }
+    .FileEditor-Sync-Conflict-Action:hover:not(:disabled){
+      background:#8884;
+    }
+    .FileEditor-Sync-Conflict-Action:disabled{
+      opacity:.35;
+      cursor:not-allowed;
+    }
+    .FileEditor-Sync-Diff-Container{
+      width:100%;
+      height:60vh;
+      min-height:20rem;
+      overflow:hidden;
+    }
+    .FileEditor-Sync-Diff-Labels{
+      display:flex;
+      justify-content:space-between;
+      padding:.35em .6em;
+      opacity:.8;
+    }
+    .FileEditor-Sync-Diff-Status{
+      margin:.5em 0;
+      color:#fbbf24;
+      overflow-wrap:anywhere;
+    }
+    .FileEditor-Sync-Conflict-Actions{
+      display:flex;
+      justify-content:flex-end;
+      margin-top:1em;
+    }
+    #FileEditor-Welcome{
+      display:none;
+      flex:1;
+      min-width:0;
+      flex-direction:column;
+      align-items:center;
+      justify-content:center;
+      gap:.8em;
+      text-align:center;
+    }
+    #FileEditor-Welcome h1{
+      margin:0;
+      font-size:2em;
+    }
+    #FileEditor-Welcome p{
+      margin:0;
+      opacity:.75;
+    }
+    body.FileEditor-Welcome-Mode content{
+      display:flex;
+      align-items:center;
+      justify-content:center;
+      width:100%;
+      height:calc(100% - var(--header-height));
+    }
+    body.FileEditor-Welcome-Mode #FileEditor-Welcome{
+      display:flex;
+    }
+    body.FileEditor-Welcome-Mode left,
+    body.FileEditor-Welcome-Mode middle,
+    body.FileEditor-Welcome-Mode right{
+      display:none !important;
+    }
     #Panel-Content{
       font-size:.8em;
       line-break: anywhere;
@@ -270,6 +434,12 @@
     FileEditor.root = function(){
       return "__INITIAL_PATH__"
     }
+    FileEditor.HasOpenedFolder = function(){
+      const root = FileEditor.root().replace(/\/+$/,"")
+      const explicitlyOpened = new URLSearchParams(window.location.search).get("folder")=="opened"
+      return Boolean(root) || explicitlyOpened
+    }
+    document.body.classList.toggle("FileEditor-Welcome-Mode",!FileEditor.HasOpenedFolder())
     FileEditor.path = function(){
       return "__API_PATH__"
     }
@@ -367,7 +537,14 @@
       const renderDirectory = function(directory){
         current = directory.replace(/\/+$/,"") || "/"
         pathLabel.textContent = current
-        list.textContent = "Loading..."
+        list.textContent = ""
+        const loadingButton = document.createElement("button")
+        loadingButton.type = "button"
+        loadingButton.className = "FileEditor-FolderPicker-Folder FileEditor-FolderPicker-Loading"
+        loadingButton.textContent = "..."
+        loadingButton.disabled = true
+        loadingButton.setAttribute("aria-label","Loading folders")
+        list.appendChild(loadingButton)
         const thisRequest = ++requestId
         FileEditor.Api("dir",[current]).then(data=>{
           if(thisRequest!==requestId || !overlay.isConnected) return
@@ -410,7 +587,7 @@
       }
       openButton.onclick = function(){
         const path = current.split("/").filter(Boolean).map(encodeURIComponent).join("/")
-        const url = FileEditor.path().replace(/\/+$/,"")+"/root"+(path ? "/"+path : "")
+        const url = FileEditor.path().replace(/\/+$/,"")+"/root"+(path ? "/"+path : "")+"?folder=opened"
         window.open(url,"_blank","noopener,noreferrer")
         close()
       }
@@ -421,10 +598,13 @@
     }
 
     document.getElementById("FileEditor-Open").addEventListener("click",FileEditor.OpenFolderPicker)
+    document.addEventListener("DOMContentLoaded",function(){
+      const welcomeOpen = document.getElementById("FileEditor-Welcome-Open")
+      if(welcomeOpen) welcomeOpen.addEventListener("click",FileEditor.OpenFolderPicker)
+    })
     
     FileEditor.reload = function(){
-      const root = FileEditor.root().replace(/\/+$/,"")
-      if(!root){
+      if(!FileEditor.HasOpenedFolder() || !FileEditor.root()){
         const treeView = document.getElementById("FileEditor-TreeView")
         if(treeView) treeView.textContent = "Select a folder with Open."
         return Promise.resolve()
@@ -452,10 +632,729 @@
     }
     FileEditor.reload();
     document.addEventListener("DOMContentLoaded",function(){
-      if(!FileEditor.root().replace(/\/+$/,"")){
+      if(!FileEditor.HasOpenedFolder()){
         const treeView = document.getElementById("FileEditor-TreeView")
         if(treeView) treeView.textContent = "Select a folder with Open."
       }
+    })
+
+    FileEditor.Sync = {
+      handle:null,
+      baseline:Object.create(null),
+      timer:null,
+      running:false,
+      stopRequested:false,
+      notifiedConflicts:new Set(),
+      lastConflictPaths:[],
+      lastLocalSnapshot:null,
+      lastRemoteSnapshot:null,
+      button:null,
+      status:null,
+      setStatus:function(message){
+        if(this.status) this.status.textContent = message
+      },
+      editor:function(relative){
+        const path = this.remotePath(relative)
+        return window.editors && window.editors[path]
+      },
+      editorIsDirty:function(relative){
+        const current = this.editor(relative)
+        return current && current.savedValue!==current.getValue()
+      },
+      refreshEditor:function(relative,content){
+        const current = this.editor(relative)
+        if(current && current.savedValue===current.getValue()){
+          current.setValue(content)
+          current.savedValue = current.getValue()
+        }
+      },
+      showConflictModal:function(paths,local,remote){
+        const dialog = document.getElementById("FileEditor-Sync-Conflict-Dialog")
+        const tableBody = document.getElementById("FileEditor-Sync-Conflict-Table-Body")
+        tableBody.textContent = ""
+        paths.forEach(path=>{
+          const localEntry = local.get(path)
+          const remoteEntry = remote.get(path)
+          const localIsFile = localEntry && localEntry.type=="file"
+          const remoteIsFile = remoteEntry && remoteEntry.type=="file"
+          const canDownload = remoteIsFile && (!localEntry || localIsFile)
+          const canUpload = localIsFile && (!remoteEntry || remoteIsFile)
+          const canView = localIsFile && remoteIsFile
+          const row = document.createElement("tr")
+          const pathCell = document.createElement("td")
+          if(canView){
+            const pathButton = document.createElement("button")
+            pathButton.type = "button"
+            pathButton.className = "FileEditor-Sync-Conflict-Path"
+            pathButton.textContent = path
+            pathButton.title = "View file differences"
+            pathButton.onclick = ()=>this.viewConflict(path)
+            pathCell.appendChild(pathButton)
+          }else{
+            pathCell.textContent = path
+          }
+          row.appendChild(pathCell)
+
+          const editorCell = document.createElement("td")
+          const activeEditor = remoteIsFile ? this.editor(path) : null
+          editorCell.textContent = !remoteEntry ? "-" :
+            remoteEntry.type=="dir" ? "Folder" :
+            (activeEditor ? new Blob([activeEditor.getValue()]).size : remoteEntry.size)+" B"
+          row.appendChild(editorCell)
+
+          const localCell = document.createElement("td")
+          localCell.textContent = !localEntry ? "-" :
+            localEntry.type=="dir" ? "Folder" : localEntry.file.size+" B"
+          row.appendChild(localCell)
+
+          const makeAction = (icon,title,enabled,action)=>{
+            const button = document.createElement("button")
+            button.type = "button"
+            button.className = "FileEditor-Sync-Conflict-Action"
+            button.textContent = icon
+            button.title = title
+            button.setAttribute("aria-label",title+" "+path)
+            button.disabled = !enabled
+            button.onclick = ()=>action(row)
+            return button
+          }
+          const downloadCell = document.createElement("td")
+          downloadCell.appendChild(makeAction("⬇","Download editor version to local folder",canDownload,row=>this.resolveConflict(path,"download",row)))
+          row.appendChild(downloadCell)
+          const uploadCell = document.createElement("td")
+          uploadCell.appendChild(makeAction("⬆","Upload local version to editor",canUpload,row=>this.resolveConflict(path,"upload",row)))
+          row.appendChild(uploadCell)
+          const viewCell = document.createElement("td")
+          viewCell.appendChild(makeAction("⌕","View differences",canView,()=>this.viewConflict(path)))
+          row.appendChild(viewCell)
+          tableBody.appendChild(row)
+        })
+        if(!dialog.open){
+          if(typeof dialog.showModal=="function") dialog.showModal()
+          else dialog.setAttribute("open","")
+        }
+      },
+      resolveConflict:async function(path,direction,row){
+        if(this.running){
+          this.setStatus("Wait for the current sync operation to finish.")
+          return
+        }
+        this.running = true
+        row.querySelectorAll("button").forEach(button=>button.disabled=true)
+        try{
+          if(!this.handle || await this.handle.queryPermission({mode:"readwrite"})!="granted"){
+            throw new Error("Local folder permission is unavailable.")
+          }
+          const [local,remote] = await Promise.all([this.scanLocal(),this.scanRemote()])
+          const localEntry = local.get(path)
+          const remoteEntry = remote.get(path)
+
+          const previous = this.baseline[path]
+          if(direction=="download"){
+            if(!remoteEntry || remoteEntry.type!="file" || localEntry && localEntry.type!="file"){
+              throw new Error("The editor version is no longer available for download.")
+            }
+            const activeEditor = this.editor(path)
+            const blob = activeEditor && this.editorIsDirty(path)
+              ? new Blob([activeEditor.getValue()])
+              : await this.download(path)
+            await this.writeLocal(path,blob)
+            if(previous){
+              this.baseline[path]=Object.assign({},previous,{localSignature:null,localHash:null})
+            }
+          }else{
+            if(!localEntry || localEntry.type!="file" || remoteEntry && remoteEntry.type!="file"){
+              throw new Error("The local version is no longer available for upload.")
+            }
+            await this.upload(path,localEntry.file)
+            if(previous){
+              this.baseline[path]=Object.assign({},previous,{remoteSignature:null,remoteHash:null})
+            }
+            const activeEditor = this.editor(path)
+            if(activeEditor){
+              const content = await localEntry.file.text()
+              activeEditor.setValue(content)
+              activeEditor.savedValue = activeEditor.getValue()
+            }
+            await FileEditor.reload()
+          }
+
+          row.remove()
+          this.notifiedConflicts.delete(path)
+          this.lastConflictPaths = this.lastConflictPaths.filter(conflictPath=>conflictPath!=path)
+          const dialog = document.getElementById("FileEditor-Sync-Conflict-Dialog")
+          if(!document.getElementById("FileEditor-Sync-Conflict-Table-Body").querySelector("tr")){
+            if(typeof dialog.close=="function") dialog.close()
+            else dialog.removeAttribute("open")
+          }
+          this.setStatus("Resolved conflict: "+path)
+          setTimeout(()=>this.syncOnce(),100)
+        }catch(error){
+          console.error("[FileEditor.Sync.resolveConflict]",error)
+          this.setStatus("Conflict resolution failed: "+error.message)
+          row.querySelectorAll("button").forEach(button=>button.disabled=false)
+        }finally{
+          this.running = false
+        }
+      },
+      disposeDiff:function(){
+        if(!this.diffEditor) return
+        const model = this.diffEditor.getModel()
+        this.diffEditor.dispose()
+        if(model){
+          model.original.dispose()
+          model.modified.dispose()
+        }
+        this.diffEditor = null
+      },
+      viewConflict:async function(path){
+        const requestId = this.viewRequest = (this.viewRequest || 0)+1
+        const dialog = document.getElementById("FileEditor-Sync-Diff-Dialog")
+        const title = document.getElementById("FileEditor-Sync-Diff-Title")
+        const status = document.getElementById("FileEditor-Sync-Diff-Status")
+        const container = document.getElementById("FileEditor-Sync-Diff-Container")
+        title.textContent = path
+        status.hidden = true
+        status.textContent = ""
+        container.hidden = true
+        this.disposeDiff()
+        if(!dialog.open){
+          if(typeof dialog.showModal=="function") dialog.showModal()
+          else dialog.setAttribute("open","")
+        }
+        status.hidden = false
+        status.textContent = "Loading diff..."
+        try{
+          const [local,remote] = await Promise.all([this.scanLocal(),this.scanRemote()])
+          if(requestId!=this.viewRequest || !dialog.open) return
+          const localEntry = local.get(path)
+          const remoteEntry = remote.get(path)
+          if(!localEntry || !remoteEntry || localEntry.type!="file" || remoteEntry.type!="file"){
+            throw new Error("The conflicting file is no longer available on both sides.")
+          }
+          const activeEditor = this.editor(path)
+          const editorText = activeEditor && this.editorIsDirty(path)
+            ? activeEditor.getValue()
+            : new TextDecoder("utf-8",{fatal:true}).decode(await (await this.download(path)).arrayBuffer())
+          const localText = new TextDecoder("utf-8",{fatal:true}).decode(await localEntry.file.arrayBuffer())
+          await new Promise((resolve,reject)=>require(["vs/editor/editor.main"],resolve,reject))
+          if(requestId!=this.viewRequest || !dialog.open) return
+          const languageName = path.split(".").pop().toLowerCase()
+          const language = languageName=="js" ? "javascript" : languageName
+          const supported = monaco.languages.getLanguages().some(item=>item.id==language)
+          const original = monaco.editor.createModel(editorText,supported ? language : "plaintext")
+          const modified = monaco.editor.createModel(localText,supported ? language : "plaintext")
+          container.hidden = false
+          this.diffEditor = monaco.editor.createDiffEditor(container,{
+            automaticLayout:true,
+            readOnly:true,
+            renderSideBySide:true,
+            minimap:{enabled:false},
+            theme:"master-"+(document.body.classList.contains("theme-dark") ? "dark" : "light")
+          })
+          this.diffEditor.setModel({original,modified})
+          status.hidden = true
+        }catch(error){
+          console.error("[FileEditor.Sync.viewConflict]",error)
+          status.textContent = "Unable to display text diff: "+error.message
+        }
+      },
+      remotePath:function(relative){
+        const root = FileEditor.root().replace(/\/+$/,"")
+        return (root || "")+(relative ? "/"+relative : "") || "/"
+      },
+      encoded:function(value){
+        return btoa(unescape(encodeURIComponent(value)))
+      },
+      api:async function(command,parameters=[],fields={}){
+        const body = new URLSearchParams({
+          action:"command",
+          command,
+          parameters:parameters.map(value=>this.encoded(String(value))).join(",")
+        })
+        Object.keys(fields).forEach(key=>body.set(key,String(fields[key])))
+        const response = await fetch(FileEditor.path(),{method:"POST",body})
+        let result
+        try{
+          result = await response.json()
+        }catch(error){
+          throw new Error("Invalid API response for "+command)
+        }
+        if(!response.ok || result.status!="success"){
+          throw new Error(result.data || response.statusText || command+" failed")
+        }
+        return result.data
+      },
+      download:async function(relative){
+        const query = new URLSearchParams({
+          action:"command",
+          command:"download",
+          parameters:this.encoded(this.remotePath(relative))
+        })
+        const response = await fetch(FileEditor.path()+"?"+query)
+        if(!response.ok){
+          let message = response.statusText
+          try{
+            const result = await response.json()
+            message = result.data || message
+          }catch(error){
+            message = response.statusText || "HTTP "+response.status
+          }
+          throw new Error(message || "Download failed: "+relative)
+        }
+        return response.blob()
+      },
+      scanLocal:async function(){
+        const files = new Map()
+        const walk = async function(directory,base){
+          for await (const [name,entry] of directory.entries()){
+            if(!base && FileEditor.root().replace(/\/+$/,"")==="" && name==".trash") continue
+            const relative = base ? base+"/"+name : name
+            if(entry.kind=="directory"){
+              files.set(relative,{type:"dir",handle:entry,signature:"dir"})
+              await walk(entry,relative)
+            }else{
+              const file = await entry.getFile()
+              files.set(relative,{
+                type:"file",
+                handle:entry,
+                file,
+                signature:file.size+":"+file.lastModified
+              })
+            }
+          }
+        }
+        await walk(this.handle,"")
+        return files
+      },
+      scanRemote:async function(){
+        const files = new Map()
+        const walk = async (directory,base)=>{
+          const data = await this.api("dir",[directory])
+          const folders = data.list.folders || []
+          const entries = data.list.files || []
+          for(const folder of folders){
+            if(!base && FileEditor.root().replace(/\/+$/,"")==="" && folder.name==".trash") continue
+            const relative = base ? base+"/"+folder.name : folder.name
+            files.set(relative,{type:"dir",signature:"dir"})
+            await walk(directory.replace(/\/+$/,"")+"/"+folder.name,relative)
+          }
+          for(const file of entries){
+            const relative = base ? base+"/"+file.name : file.name
+            files.set(relative,{
+              type:"file",
+              signature:[file.inode,file.size,file.time].join(":"),
+              size:Number(file.size)
+            })
+          }
+        }
+        await walk(FileEditor.root(),"")
+        return files
+      },
+      hash:async function(buffer){
+        const digest = await crypto.subtle.digest("SHA-256",buffer)
+        return Array.from(new Uint8Array(digest),byte=>byte.toString(16).padStart(2,"0")).join("")
+      },
+      fileHash:async function(relative,local,remote,previous){
+        const localHash = async()=>{
+          if(!local) return null
+          if(previous && previous.localSignature==local.signature && previous.localHash) return previous.localHash
+          if(local.file.size>32*1024*1024) throw new Error("File exceeds 32 MB: "+relative)
+          return this.hash(await local.file.arrayBuffer())
+        }
+        const remoteHash = async()=>{
+          if(!remote) return null
+          if(previous && previous.remoteSignature==remote.signature && previous.remoteHash) return previous.remoteHash
+          if(remote.size>32*1024*1024) throw new Error("File exceeds 32 MB: "+relative)
+          const blob = await this.download(relative)
+          return this.hash(await blob.arrayBuffer())
+        }
+        const values = await Promise.all([localHash(),remoteHash()])
+        return {localHash:values[0],remoteHash:values[1]}
+      },
+      ensureLocalDirectory:async function(relative){
+        let directory = this.handle
+        if(!relative) return directory
+        for(const part of relative.split("/")){
+          directory = await directory.getDirectoryHandle(part,{create:true})
+        }
+        return directory
+      },
+      localParent:async function(relative,create){
+        const parts = relative.split("/")
+        const name = parts.pop()
+        const parent = await this.ensureLocalDirectory(create ? parts.join("/") : "")
+        let directory = parent
+        if(!create){
+          for(const part of parts) directory = await directory.getDirectoryHandle(part)
+        }
+        return {directory,name}
+      },
+      writeLocal:async function(relative,blob){
+        const parent = await this.localParent(relative,true)
+        const handle = await parent.directory.getFileHandle(parent.name,{create:true})
+        const writable = await handle.createWritable()
+        try{
+          await writable.write(blob)
+          await writable.close()
+        }catch(error){
+          try{
+            await writable.abort()
+          }catch(abortError){
+            console.error("[FileEditor.Sync.abort]",abortError)
+          }
+          throw error
+        }
+      },
+      removeLocal:async function(relative){
+        const parent = await this.localParent(relative,false)
+        await parent.directory.removeEntry(parent.name)
+      },
+      upload:async function(relative,file){
+        const separator = relative.lastIndexOf("/")
+        const directory = separator<0 ? "" : relative.substring(0,separator)
+        const name = relative.substring(separator+1)
+        const target = this.remotePath(directory)
+        if(directory) await this.api("mkdir",[target])
+        const body = new FormData()
+        body.set("action","command")
+        body.set("command","upload")
+        body.set("parameters",this.encoded(target))
+        body.set("replace","true")
+        body.append("upload",file,name)
+        const response = await fetch(FileEditor.path(),{method:"POST",body})
+        let result
+        try{
+          result = await response.json()
+        }catch(error){
+          throw new Error("Invalid upload response for "+relative)
+        }
+        if(!response.ok || result.status!="success"){
+          throw new Error(result.data || response.statusText || "Upload failed: "+relative)
+        }
+      },
+      syncOnce:async function(){
+        if(this.running || !this.handle) return
+        this.running = true
+        try{
+          const permission = await this.handle.queryPermission({mode:"readwrite"})
+          if(permission!="granted"){
+            this.stop("Local folder permission was revoked. Start sync again to grant access.")
+            return
+          }
+          const local = await this.scanLocal()
+          const remote = await this.scanRemote()
+          const previous = this.baseline
+          const paths = Array.from(new Set([
+            ...Object.keys(previous),
+            ...local.keys(),
+            ...remote.keys()
+          ])).sort()
+          let changed = 0
+          let remoteChanged = false
+          let conflicts = 0
+          const conflictPaths = []
+          const next = Object.assign(Object.create(null),previous)
+          const invalidateSignature = function(relative,side){
+            if(!next[relative]) return
+            const entry = Object.assign({},next[relative])
+            entry[side+"Signature"] = null
+            entry[side+"Hash"] = null
+            next[relative] = entry
+          }
+
+          for(const relative of paths){
+            const before = previous[relative]
+            const localEntry = local.get(relative)
+            const remoteEntry = remote.get(relative)
+            if((localEntry && remoteEntry && localEntry.type!=remoteEntry.type) ||
+              (before && ((localEntry && before.type!=localEntry.type) || (remoteEntry && before.type!=remoteEntry.type)))){
+              conflicts++
+              conflictPaths.push(relative)
+              continue
+            }
+            if(localEntry && localEntry.type=="dir" || remoteEntry && remoteEntry.type=="dir"){
+              if(!before){
+                if(localEntry && !remoteEntry){
+                  await this.api("mkdir",[this.remotePath(relative)])
+                  remoteChanged = true
+                  changed++
+                }else if(remoteEntry && !localEntry){
+                  await this.ensureLocalDirectory(relative)
+                  changed++
+                }else if(localEntry && remoteEntry){
+                  next[relative]={type:"dir"}
+                }
+              }else if(localEntry && remoteEntry){
+                next[relative]={type:"dir"}
+              }else if(!localEntry && !remoteEntry){
+                delete next[relative]
+              }else{
+                const side = localEntry ? local : remote
+                const hasChildren = Array.from(side.keys()).some(path=>path.startsWith(relative+"/"))
+                if(!hasChildren){
+                  if(localEntry){
+                    if(this.editorIsDirty(relative)){
+                      conflicts++
+                      conflictPaths.push(relative)
+                      continue
+                    }
+                    const parent = await this.localParent(relative,false)
+                    await parent.directory.removeEntry(parent.name)
+                  }else{
+                    await this.api("rm",[this.remotePath(relative)])
+                    remoteChanged = true
+                  }
+                  changed++
+                  delete next[relative]
+                }else{
+                  conflicts++
+                  conflictPaths.push(relative)
+                }
+              }
+              continue
+            }
+            if(!localEntry && !remoteEntry){
+              delete next[relative]
+              continue
+            }
+            const hashes = await this.fileHash(relative,localEntry,remoteEntry,before)
+            const localHash = hashes.localHash
+            const remoteHash = hashes.remoteHash
+            if(localEntry && remoteEntry){
+              if(localHash==remoteHash){
+                next[relative]={
+                  type:"file",
+                  hash:localHash,
+                  localHash,
+                  remoteHash,
+                  localSignature:localEntry.signature,
+                  remoteSignature:remoteEntry.signature
+                }
+              }else if(before && before.hash){
+                const localFileChanged = localHash!=before.hash
+                const remoteFileChanged = remoteHash!=before.hash
+                if(localFileChanged && !remoteFileChanged){
+                  if(this.editorIsDirty(relative)){
+                    conflicts++
+                    conflictPaths.push(relative)
+                    continue
+                  }
+                  await this.upload(relative,localEntry.file)
+                  invalidateSignature(relative,"remote")
+                  remoteChanged = true
+                  this.refreshEditor(relative,await localEntry.file.text())
+                  changed++
+                }else if(remoteFileChanged && !localFileChanged){
+                  if(this.editorIsDirty(relative)){
+                    conflicts++
+                    conflictPaths.push(relative)
+                    continue
+                  }
+                  const blob = await this.download(relative)
+                  await this.writeLocal(relative,blob)
+                  invalidateSignature(relative,"local")
+                  this.refreshEditor(relative,await blob.text())
+                  changed++
+                }else{
+                  conflicts++
+                  conflictPaths.push(relative)
+                  next[relative]=Object.assign({},before,{
+                    localHash,
+                    remoteHash,
+                    localSignature:localEntry.signature,
+                    remoteSignature:remoteEntry.signature
+                  })
+                }
+              }else{
+                conflicts++
+                conflictPaths.push(relative)
+                next[relative]={
+                  type:"file",
+                  hash:null,
+                  localHash,
+                  remoteHash,
+                  localSignature:localEntry.signature,
+                  remoteSignature:remoteEntry.signature
+                }
+              }
+            }else if(localEntry){
+              if(!before){
+                await this.upload(relative,localEntry.file)
+                remoteChanged = true
+                changed++
+              }else if(before.hash && localHash==before.hash){
+                if(this.editorIsDirty(relative)){
+                  conflicts++
+                  conflictPaths.push(relative)
+                  continue
+                }
+                await this.removeLocal(relative)
+                changed++
+                delete next[relative]
+              }else if(before.hash){
+                conflicts++
+                conflictPaths.push(relative)
+              }else{
+                if(this.editorIsDirty(relative)){
+                  conflicts++
+                  conflictPaths.push(relative)
+                  continue
+                }
+                await this.upload(relative,localEntry.file)
+                invalidateSignature(relative,"remote")
+                remoteChanged = true
+                this.refreshEditor(relative,await localEntry.file.text())
+                changed++
+              }
+            }else if(remoteEntry){
+              if(!before){
+                await this.writeLocal(relative,await this.download(relative))
+                changed++
+              }else if(before.hash && remoteHash==before.hash){
+                if(this.editorIsDirty(relative)){
+                  conflicts++
+                  conflictPaths.push(relative)
+                  continue
+                }
+                await this.api("rm",[this.remotePath(relative)])
+                remoteChanged = true
+                changed++
+                delete next[relative]
+              }else if(before.hash){
+                conflicts++
+                conflictPaths.push(relative)
+              }else{
+                if(this.editorIsDirty(relative)){
+                  conflicts++
+                  conflictPaths.push(relative)
+                  continue
+                }
+                const blob = await this.download(relative)
+                await this.writeLocal(relative,blob)
+                invalidateSignature(relative,"local")
+                this.refreshEditor(relative,await blob.text())
+                changed++
+              }
+            }
+          }
+
+          this.baseline = next
+          if(remoteChanged) await FileEditor.reload()
+          this.lastConflictPaths = conflictPaths.slice()
+          this.lastLocalSnapshot = local
+          this.lastRemoteSnapshot = remote
+          const newConflicts = conflictPaths.filter(path=>!this.notifiedConflicts.has(path))
+          this.notifiedConflicts = new Set(conflictPaths)
+          if(newConflicts.length) this.showConflictModal(conflictPaths,local,remote)
+          const folderName = this.handle.name
+          this.setStatus(folderName+": "+(changed ? changed+" change(s) synced. " : "Up to date. ")+
+            (conflicts ? conflicts+" conflict(s): "+conflictPaths.slice(0,3).join(", ")+(conflicts>3?", ...":"") : "Watching for changes."))
+        }catch(error){
+          console.error("[FileEditor.Sync]",error)
+          this.setStatus("Sync error: "+error.message)
+        }finally{
+          this.running = false
+          if(this.stopRequested){
+            this.handle = null
+            this.stopRequested = false
+            if(this.button) this.button.textContent = "Sync"
+          }
+        }
+      },
+      start:async function(){
+        if(!window.showDirectoryPicker){
+          this.setStatus("Folder sync requires a supported browser and HTTPS or localhost.")
+          return
+        }
+        try{
+          if(!FileEditor.HasOpenedFolder() || !FileEditor.root()){
+            this.setStatus("Open a server folder before starting sync.")
+            return
+          }
+          const handle = await window.showDirectoryPicker({mode:"readwrite"})
+          const permission = await handle.requestPermission({mode:"readwrite"})
+          if(permission!="granted") throw new Error("Read/write permission was not granted.")
+          this.baseline = Object.create(null)
+          this.stopRequested = false
+          this.notifiedConflicts = new Set()
+          this.lastConflictPaths = []
+          this.lastLocalSnapshot = null
+          this.lastRemoteSnapshot = null
+          this.handle = handle
+          this.button.textContent = "Stop sync"
+          await this.syncOnce()
+          if(this.handle) this.timer = setInterval(()=>this.syncOnce(),2000)
+        }catch(error){
+          console.error("[FileEditor.Sync.start]",error)
+          this.handle = null
+          this.setStatus(error.name=="AbortError" ? "Folder selection canceled." : "Sync error: "+error.message)
+        }
+      },
+      stop:function(message){
+        if(this.timer) clearInterval(this.timer)
+        this.timer = null
+        if(this.running){
+          this.stopRequested = true
+          if(this.button) this.button.textContent = "Stopping..."
+          if(message) this.setStatus(message)
+          return
+        }
+        this.handle = null
+        this.stopRequested = false
+        if(this.button) this.button.textContent = "Sync"
+        if(message) this.setStatus(message)
+      }
+    }
+
+    document.addEventListener("DOMContentLoaded",function(){
+      FileEditor.Sync.button = document.getElementById("FileEditor-Sync-Button")
+      FileEditor.Sync.status = document.getElementById("FileEditor-Sync-Status")
+      FileEditor.Sync.button.addEventListener("click",function(){
+        if(FileEditor.Sync.handle) FileEditor.Sync.stop("Sync stopped.")
+        else FileEditor.Sync.start()
+      })
+      FileEditor.Sync.status.addEventListener("click",function(){
+        if(FileEditor.Sync.lastConflictPaths.length){
+          FileEditor.Sync.showConflictModal(
+            FileEditor.Sync.lastConflictPaths,
+            FileEditor.Sync.lastLocalSnapshot,
+            FileEditor.Sync.lastRemoteSnapshot
+          )
+        }
+      })
+      const toggleFunctions = document.getElementById("FileEditor-Toggle-Functions")
+      const functionsPanel = document.getElementById("Panel-Functions-Panel")
+      toggleFunctions.addEventListener("click",function(){
+        const expanded = toggleFunctions.getAttribute("aria-expanded")!="true"
+        functionsPanel.hidden = !expanded
+        toggleFunctions.setAttribute("aria-expanded",String(expanded))
+      })
+      const conflictDialog = document.getElementById("FileEditor-Sync-Conflict-Dialog")
+      const closeConflictDialog = function(){
+        if(typeof conflictDialog.close=="function") conflictDialog.close()
+        else conflictDialog.removeAttribute("open")
+      }
+      document.getElementById("FileEditor-Sync-Conflict-Close").addEventListener("click",function(){
+        closeConflictDialog()
+      })
+      conflictDialog.addEventListener("click",function(event){
+        if(event.target===conflictDialog) closeConflictDialog()
+      })
+      const diffDialog = document.getElementById("FileEditor-Sync-Diff-Dialog")
+      const closeDiffDialog = function(){
+        FileEditor.Sync.viewRequest = (FileEditor.Sync.viewRequest || 0)+1
+        if(typeof diffDialog.close=="function") diffDialog.close()
+        else diffDialog.removeAttribute("open")
+        FileEditor.Sync.disposeDiff()
+      }
+      document.getElementById("FileEditor-Sync-Diff-Close").addEventListener("click",closeDiffDialog)
+      diffDialog.addEventListener("click",function(event){
+        if(event.target===diffDialog) closeDiffDialog()
+      })
+      diffDialog.addEventListener("close",function(){
+        FileEditor.Sync.disposeDiff()
+      })
     })
 
     FileEditor.TreeView = {
@@ -757,6 +1656,7 @@
         $$(".FileEditor-TreeView-Title-Current").map(e=>e.classList.remove("FileEditor-TreeView-Title-Current"))
         menuItem.classList.add("FileEditor-TreeView-Title-Current")
         editor.path = path
+        editor.savedValue = editor.getValue()
         window.addEventListener('resize', () => { editor.layout(); });
         editors[path]=editor
         window.editor = editor
@@ -765,8 +1665,13 @@
     window.addEventListener("keydown",function(event){
       console.log(event)
       if(event.ctrlKey && event.keyCode==83){
-        FileEditor.Api("save",[editor.path],{content:Encode(editor.getValue())})
-          .then(result=>console.log("[FileEditor.save]",result))
+        const currentEditor = editor
+        const savedContent = currentEditor.getValue()
+        FileEditor.Api("save",[currentEditor.path],{content:Encode(savedContent)})
+          .then(result=>{
+            console.log("[FileEditor.save]",result)
+            currentEditor.savedValue = savedContent
+          })
           .catch(error=>console.error("[FileEditor.save]",error))
         event.preventDefault();
         return false;
@@ -925,6 +1830,11 @@ FileEditor.createIframe = function(parent){
 </header>
 
 <content>
+  <div id="FileEditor-Welcome">
+    <h1># KodluyoEDITOR</h1>
+    <p>Select a folder with Open.</p>
+    <button id="FileEditor-Welcome-Open" class="FileEditor-OpenButton" type="button">⌂ Open folder</button>
+  </div>
   <left style="padding:0;" flex-y>
     <div flex-x center>
       <div space padding style="opacity:.8;">File System</div>
@@ -935,7 +1845,7 @@ FileEditor.createIframe = function(parent){
     <div space id="FileEditor-TreeView"></div>
   </left>
   <middle></middle>
-  <right>
+  <right id="Panel-Functions-Panel">
     <div flex-y id="Panel-Functions" style="height:100%;">
       <div flex-x center>
         <div space padding style="opacity:.8;">Functions</div>
@@ -948,7 +1858,38 @@ FileEditor.createIframe = function(parent){
   </right>
 </content>
 
+<dialog id="FileEditor-Sync-Conflict-Dialog" class="FileEditor-Sync-Conflict-Dialog" aria-labelledby="FileEditor-Sync-Conflict-Title" aria-describedby="FileEditor-Sync-Conflict-Description">
+  <h2 id="FileEditor-Sync-Conflict-Title">Sync conflict detected</h2>
+  <p id="FileEditor-Sync-Conflict-Description">These paths changed on both sides or could not be reconciled safely. No conflicting version was overwritten. Resolve the files manually; syncing will continue when the versions match.</p>
+  <div class="FileEditor-Sync-Conflict-Table-Wrapper">
+    <table class="FileEditor-Sync-Conflict-Table">
+      <thead>
+        <tr>
+          <th>file_path</th>
+          <th>on_editor</th>
+          <th>on_local</th>
+          <th>Download</th>
+          <th>Upload</th>
+          <th>View</th>
+        </tr>
+      </thead>
+      <tbody id="FileEditor-Sync-Conflict-Table-Body"></tbody>
+    </table>
+  </div>
+  <div class="FileEditor-Sync-Conflict-Actions">
+    <button id="FileEditor-Sync-Conflict-Close" class="FileEditor-OpenButton" type="button">Close</button>
+  </div>
+</dialog>
 
+<dialog id="FileEditor-Sync-Diff-Dialog" class="FileEditor-Sync-Conflict-Dialog" aria-labelledby="FileEditor-Sync-Diff-Title">
+  <h2 id="FileEditor-Sync-Diff-Title"></h2>
+  <div class="FileEditor-Sync-Diff-Labels"><span>on_editor</span><span>on_local</span></div>
+  <p id="FileEditor-Sync-Diff-Status" class="FileEditor-Sync-Diff-Status" role="status"></p>
+  <div id="FileEditor-Sync-Diff-Container" class="FileEditor-Sync-Diff-Container" hidden></div>
+  <div class="FileEditor-Sync-Conflict-Actions">
+    <button id="FileEditor-Sync-Diff-Close" class="FileEditor-OpenButton" type="button">Close</button>
+  </div>
+</dialog>
 
 
 
