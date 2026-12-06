@@ -37,6 +37,9 @@
       cursor:pointer;
       border-radius:.2em;
     }
+    .FileEditor-TreeView-Title[type=dir] .space{
+      cursor:pointer;
+    }
     .FileEditor-TreeView-Title-Icon:hover{
       background:#8884;
     }
@@ -455,7 +458,9 @@
       }
     })
 
-    FileEditor.TreeView = {}
+    FileEditor.TreeView = {
+      openFolders: new Set()
+    }
     FileEditor.TreeView.Render = function(data){
       FileEditor.TreeView.files = data
       FileEditor.TreeView.tree  = FileEditor.TreeView.BuildTree(data)
@@ -608,7 +613,7 @@
       
       let text   = document.createElement("div")
       text.classList.add("space")
-      if(data.type=="file") text.classList.add("hover")
+      if(data.type=="file" || data.type=="dir") text.classList.add("hover")
       text.textContent = data.name
       title.appendChild(text)
 
@@ -626,15 +631,22 @@
       let children = document.createElement("div")
       children.classList.add("FileEditor-TreeView-Children")
       if(data.type=="dir"){
-        children.hidden = depth>0
+        children.hidden = depth>0 && !FileEditor.TreeView.openFolders.has(data.path)
         icon.setAttribute("title","Toggle folder")
         icon.setAttribute("aria-expanded",String(!children.hidden))
-        icon.onclick = function(event){
+        const toggleFolder = function(event){
           event.stopPropagation()
           FileEditor.TreeView.CloseContextMenu()
           children.hidden = !children.hidden
           icon.setAttribute("aria-expanded",String(!children.hidden))
+          if(children.hidden){
+            FileEditor.TreeView.openFolders.delete(data.path)
+          }else{
+            FileEditor.TreeView.openFolders.add(data.path)
+          }
         }
+        icon.onclick = toggleFolder
+        text.onclick = toggleFolder
       }
       parent.appendChild(title)
       parent.appendChild(children)
