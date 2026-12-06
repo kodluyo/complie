@@ -8,10 +8,7 @@
   <div title="">Kodluyo Editor</div>
   <button id="FileEditor-Open" type="button" class="FileEditor-OpenButton">⌂ Open</button>
   <div class="space"></div>
-  <div class="FileEditor-Header-Sync-Log">
-    <span>⟳ Sync log</span>
-    <button id="FileEditor-Sync-Status" class="FileEditor-Sync-Status" type="button" aria-label="Open sync log or conflict details" aria-live="polite" title="Click to view unresolved conflicts">Not syncing</button>
-  </div>
+  <button id="FileEditor-Sync-Status" class="FileEditor-Sync-Status" data-state="idle" type="button" aria-label="Sync has not started" aria-live="polite" title="Sync has not started"><span class="FileEditor-Sync-Status-Icon" aria-hidden="true">—</span><span class="FileEditor-Sync-Status-Text">Sync has not started</span></button>
   <button id="FileEditor-Sync-Button" class="FileEditor-OpenButton" type="button" title="Choose a local folder and start syncing">⇅ Sync</button>
   <button id="FileEditor-Toggle-Functions" class="FileEditor-OpenButton" type="button" title="Show or hide Functions" aria-label="Toggle Functions panel" aria-controls="Panel-Functions-Panel" aria-expanded="true">ƒ Functions</button>
   
@@ -46,29 +43,40 @@
     .FileEditor-TreeView-Title[type=dir] .space{
       cursor:pointer;
     }
-    .FileEditor-Header-Sync-Log{
+    .FileEditor-Sync-Status{
       display:flex;
       align-items:center;
-      gap:.35em;
+      gap:.4em;
       min-width:0;
       max-width:36vw;
-    }
-    .FileEditor-Sync-Status{
-      min-width:0;
-      padding:0;
+      padding:0 .25em;
       border:0;
-      color:inherit;
+      color:#c8c8c8;
       background:transparent;
       font:inherit;
       text-align:left;
       overflow:hidden;
-      opacity:.8;
-      text-overflow:ellipsis;
       white-space:nowrap;
       cursor:pointer;
     }
+    .FileEditor-Sync-Status-Icon{
+      color:#f2f2f2;
+      font-size:1.25em;
+      font-weight:bold;
+      text-align:center;
+    }
+    .FileEditor-Sync-Status-Text{
+      overflow:hidden;
+      text-overflow:ellipsis;
+    }
     .FileEditor-Sync-Status:hover{
       text-decoration:underline;
+    }
+    .FileEditor-Sync-Status[data-state="syncing"] .FileEditor-Sync-Status-Icon{
+      color:#3794ff;
+    }
+    .FileEditor-Sync-Status[data-state="complete"] .FileEditor-Sync-Status-Icon{
+      color:#4caf50;
     }
     #Panel-Functions-Panel[hidden]{
       display:none !important;
@@ -295,10 +303,36 @@
       overflow:hidden;
     }
     .FileEditor-Sync-Diff-Labels{
-      display:flex;
-      justify-content:space-between;
+      display:grid;
+      grid-template-columns:minmax(0,1fr) minmax(0,1fr);
+      gap:.5em;
       padding:.35em .6em;
       opacity:.8;
+    }
+    .FileEditor-Sync-Diff-Side{
+      display:flex;
+      align-items:center;
+      gap:.5em;
+      min-width:0;
+    }
+    .FileEditor-Sync-Diff-Side:last-child{
+      justify-content:flex-end;
+    }
+    .FileEditor-Sync-Diff-Select{
+      padding:.2em .45em;
+      border:1px solid #8886;
+      border-radius:.25em;
+      color:inherit;
+      background:transparent;
+      font:inherit;
+      cursor:pointer;
+    }
+    .FileEditor-Sync-Diff-Select:hover:not(:disabled){
+      background:#8884;
+    }
+    .FileEditor-Sync-Diff-Select:disabled{
+      opacity:.4;
+      cursor:not-allowed;
     }
     .FileEditor-Sync-Diff-Status{
       margin:.5em 0;
@@ -648,10 +682,57 @@
       lastConflictPaths:[],
       lastLocalSnapshot:null,
       lastRemoteSnapshot:null,
+      statusUpdatedAt:0,
+      statusTimer:null,
+      pendingStatus:null,
+      syncFeedbackTimer:null,
       button:null,
       status:null,
       setStatus:function(message){
-        if(this.status) this.status.textContent = message
+        if(!this.status) return
+        const text = this.status.querySelector(".FileEditor-Sync-Status-Text")
+        if(!text) return
+        if(text.textContent==message){
+          this.pendingStatus = null
+          if(this.statusTimer) clearTimeout(this.statusTimer)
+          this.statusTimer = null
+          return
+        }
+        const elapsed = Date.now()-this.statusUpdatedAt
+        if(!this.statusUpdatedAt || elapsed>=1000){
+          if(this.statusTimer) clearTimeout(this.statusTimer)
+          this.statusTimer = null
+          this.pendingStatus = null
+          this.applyStatus(message)
+          return
+        }
+        this.pendingStatus = message
+        if(!this.statusTimer){
+          this.statusTimer = setTimeout(()=>{
+            this.statusTimer = null
+            const pending = this.pendingStatus
+            this.pendingStatus = null
+            if(pending && this.status.querySelector(".FileEditor-Sync-Status-Text").textContent!=pending){
+              this.applyStatus(pending)
+            }
+          },1000-elapsed)
+        }
+      },
+      applyStatus:function(message){
+        if(!this.status) return
+        const text = this.status.querySelector(".FileEditor-Sync-Status-Text")
+        if(!text) return
+        text.textContent = message
+        this.status.title = message
+        this.status.setAttribute("aria-label",message)
+        this.statusUpdatedAt = Date.now()
+      },
+      setIndicator:function(state){
+        if(!this.status) return
+        const indicators = {idle:"—",syncing:"⋯",complete:"✓",error:"!"}
+        this.status.dataset.state = state
+        const icon = this.status.querySelector(".FileEditor-Sync-Status-Icon")
+        if(icon) icon.textContent = indicators[state]
       },
       editor:function(relative){
         const path = this.remotePath(relative)
@@ -688,7 +769,7 @@
             pathButton.className = "FileEditor-Sync-Conflict-Path"
             pathButton.textContent = path
             pathButton.title = "View file differences"
-            pathButton.onclick = ()=>this.viewConflict(path)
+            pathButton.onclick = ()=>this.viewConflict(path,row)
             pathCell.appendChild(pathButton)
           }else{
             pathCell.textContent = path
@@ -725,7 +806,7 @@
           uploadCell.appendChild(makeAction("⬆","Upload local version to editor",canUpload,row=>this.resolveConflict(path,"upload",row)))
           row.appendChild(uploadCell)
           const viewCell = document.createElement("td")
-          viewCell.appendChild(makeAction("⌕","View differences",canView,()=>this.viewConflict(path)))
+          viewCell.appendChild(makeAction("⌕","View differences",canView,()=>this.viewConflict(path,row)))
           row.appendChild(viewCell)
           tableBody.appendChild(row)
         })
@@ -807,12 +888,31 @@
         }
         this.diffEditor = null
       },
-      viewConflict:async function(path){
+      selectConflictVersion:function(direction){
+        const path = this.diffConflictPath
+        const row = this.diffConflictRow
+        if(!path || !row) return
+        if(this.running){
+          this.setStatus("Wait for the current sync operation to finish.")
+          return
+        }
+        this.viewRequest = (this.viewRequest || 0)+1
+        const dialog = document.getElementById("FileEditor-Sync-Diff-Dialog")
+        if(typeof dialog.close=="function") dialog.close()
+        else dialog.removeAttribute("open")
+        this.disposeDiff()
+        return this.resolveConflict(path,direction,row)
+      },
+      viewConflict:async function(path,row){
         const requestId = this.viewRequest = (this.viewRequest || 0)+1
         const dialog = document.getElementById("FileEditor-Sync-Diff-Dialog")
         const title = document.getElementById("FileEditor-Sync-Diff-Title")
         const status = document.getElementById("FileEditor-Sync-Diff-Status")
         const container = document.getElementById("FileEditor-Sync-Diff-Container")
+        this.diffConflictPath = path
+        this.diffConflictRow = row || null
+        document.getElementById("FileEditor-Sync-Diff-Select-Editor").disabled = true
+        document.getElementById("FileEditor-Sync-Diff-Select-Local").disabled = true
         title.textContent = path
         status.hidden = true
         status.textContent = ""
@@ -832,6 +932,8 @@
           if(!localEntry || !remoteEntry || localEntry.type!="file" || remoteEntry.type!="file"){
             throw new Error("The conflicting file is no longer available on both sides.")
           }
+          document.getElementById("FileEditor-Sync-Diff-Select-Editor").disabled = !remoteEntry
+          document.getElementById("FileEditor-Sync-Diff-Select-Local").disabled = !localEntry
           const activeEditor = this.editor(path)
           const editorText = activeEditor && this.editorIsDirty(path)
             ? activeEditor.getValue()
@@ -1036,6 +1138,15 @@
       syncOnce:async function(){
         if(this.running || !this.handle) return
         this.running = true
+        let completed = false
+        if(this.syncFeedbackTimer) clearTimeout(this.syncFeedbackTimer)
+        this.syncFeedbackTimer = setTimeout(()=>{
+          this.syncFeedbackTimer = null
+          if(this.running){
+            this.setIndicator("syncing")
+            this.setStatus("Syncing local and editor folders...")
+          }
+        },2000)
         try{
           const permission = await this.handle.queryPermission({mode:"readwrite"})
           if(permission!="granted"){
@@ -1250,11 +1361,15 @@
           const folderName = this.handle.name
           this.setStatus(folderName+": "+(changed ? changed+" change(s) synced. " : "Up to date. ")+
             (conflicts ? conflicts+" conflict(s): "+conflictPaths.slice(0,3).join(", ")+(conflicts>3?", ...":"") : "Watching for changes."))
+          completed = true
         }catch(error){
           console.error("[FileEditor.Sync]",error)
           this.setStatus("Sync error: "+error.message)
         }finally{
           this.running = false
+          if(this.syncFeedbackTimer) clearTimeout(this.syncFeedbackTimer)
+          this.syncFeedbackTimer = null
+          this.setIndicator(completed ? "complete" : "error")
           if(this.stopRequested){
             this.handle = null
             this.stopRequested = false
@@ -1349,6 +1464,12 @@
         FileEditor.Sync.disposeDiff()
       }
       document.getElementById("FileEditor-Sync-Diff-Close").addEventListener("click",closeDiffDialog)
+      document.getElementById("FileEditor-Sync-Diff-Select-Editor").addEventListener("click",function(){
+        FileEditor.Sync.selectConflictVersion("download")
+      })
+      document.getElementById("FileEditor-Sync-Diff-Select-Local").addEventListener("click",function(){
+        FileEditor.Sync.selectConflictVersion("upload")
+      })
       diffDialog.addEventListener("click",function(event){
         if(event.target===diffDialog) closeDiffDialog()
       })
@@ -1883,7 +2004,10 @@ FileEditor.createIframe = function(parent){
 
 <dialog id="FileEditor-Sync-Diff-Dialog" class="FileEditor-Sync-Conflict-Dialog" aria-labelledby="FileEditor-Sync-Diff-Title">
   <h2 id="FileEditor-Sync-Diff-Title"></h2>
-  <div class="FileEditor-Sync-Diff-Labels"><span>on_editor</span><span>on_local</span></div>
+  <div class="FileEditor-Sync-Diff-Labels">
+    <div class="FileEditor-Sync-Diff-Side"><span>on_editor</span><button id="FileEditor-Sync-Diff-Select-Editor" class="FileEditor-Sync-Diff-Select" type="button" disabled>(select editor)</button></div>
+    <div class="FileEditor-Sync-Diff-Side"><button id="FileEditor-Sync-Diff-Select-Local" class="FileEditor-Sync-Diff-Select" type="button" disabled>(select local)</button><span>on_local</span></div>
+  </div>
   <p id="FileEditor-Sync-Diff-Status" class="FileEditor-Sync-Diff-Status" role="status"></p>
   <div id="FileEditor-Sync-Diff-Container" class="FileEditor-Sync-Diff-Container" hidden></div>
   <div class="FileEditor-Sync-Conflict-Actions">
