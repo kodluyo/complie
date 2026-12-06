@@ -8,7 +8,7 @@
   <div title="">Kodluyo Editor</div>
   <button id="FileEditor-Open" type="button" class="FileEditor-OpenButton">⌂ Open</button>
   <div class="space"></div>
-  <button id="FileEditor-Sync-Status" class="FileEditor-Sync-Status" data-state="idle" type="button" aria-label="Sync has not started" aria-live="polite" title="Sync has not started"><span class="FileEditor-Sync-Status-Icon" aria-hidden="true">—</span><span class="FileEditor-Sync-Status-Text">Sync has not started</span></button>
+  <button id="FileEditor-Sync-Status" class="FileEditor-Sync-Status" data-state="idle" data-conflict="false" type="button" aria-label="Sync has not started" aria-live="polite" title="Sync has not started"><span class="FileEditor-Sync-Status-Icon" aria-hidden="true">—</span><span class="FileEditor-Sync-Status-Text">Sync has not started</span></button>
   <button id="FileEditor-Sync-Button" class="FileEditor-OpenButton" type="button" title="Choose a local folder and start syncing">⇅ Sync</button>
   <button id="FileEditor-Toggle-Functions" class="FileEditor-OpenButton" type="button" title="Show or hide Functions" aria-label="Toggle Functions panel" aria-controls="Panel-Functions-Panel" aria-expanded="true">ƒ Functions</button>
   
@@ -57,7 +57,7 @@
       text-align:left;
       overflow:hidden;
       white-space:nowrap;
-      cursor:pointer;
+      cursor:default;
     }
     .FileEditor-Sync-Status-Icon{
       color:#f2f2f2;
@@ -69,7 +69,11 @@
       overflow:hidden;
       text-overflow:ellipsis;
     }
-    .FileEditor-Sync-Status:hover{
+    .FileEditor-Sync-Status[data-conflict="true"]{
+      cursor:pointer;
+    }
+    .FileEditor-Sync-Status[data-conflict="true"] .FileEditor-Sync-Status-Text{
+      color:#f14c4c;
       text-decoration:underline;
     }
     .FileEditor-Sync-Status[data-state="syncing"] .FileEditor-Sync-Status-Icon{
@@ -685,6 +689,7 @@
       statusUpdatedAt:0,
       statusTimer:null,
       pendingStatus:null,
+      pendingStatusConflict:false,
       syncFeedbackTimer:null,
       button:null,
       status:null,
@@ -692,7 +697,8 @@
         if(!this.status) return
         const text = this.status.querySelector(".FileEditor-Sync-Status-Text")
         if(!text) return
-        if(text.textContent==message){
+        const conflict = this.lastConflictPaths.length>0
+        if(text.textContent==message && (this.status.dataset.conflict=="true")==conflict){
           this.pendingStatus = null
           if(this.statusTimer) clearTimeout(this.statusTimer)
           this.statusTimer = null
@@ -703,28 +709,32 @@
           if(this.statusTimer) clearTimeout(this.statusTimer)
           this.statusTimer = null
           this.pendingStatus = null
-          this.applyStatus(message)
+          this.applyStatus(message,conflict)
           return
         }
         this.pendingStatus = message
+        this.pendingStatusConflict = conflict
         if(!this.statusTimer){
           this.statusTimer = setTimeout(()=>{
             this.statusTimer = null
             const pending = this.pendingStatus
+            const pendingConflict = this.pendingStatusConflict
             this.pendingStatus = null
-            if(pending && this.status.querySelector(".FileEditor-Sync-Status-Text").textContent!=pending){
-              this.applyStatus(pending)
+            const text = this.status.querySelector(".FileEditor-Sync-Status-Text")
+            if(pending && (text.textContent!=pending || (this.status.dataset.conflict=="true")!=pendingConflict)){
+              this.applyStatus(pending,pendingConflict)
             }
           },1000-elapsed)
         }
       },
-      applyStatus:function(message){
+      applyStatus:function(message,conflict){
         if(!this.status) return
         const text = this.status.querySelector(".FileEditor-Sync-Status-Text")
         if(!text) return
         text.textContent = message
-        this.status.title = message
-        this.status.setAttribute("aria-label",message)
+        this.status.dataset.conflict = String(conflict)
+        this.status.title = conflict ? message+" Click to view conflict details." : message
+        this.status.setAttribute("aria-label",this.status.title)
         this.statusUpdatedAt = Date.now()
       },
       setIndicator:function(state){
@@ -1359,8 +1369,9 @@
           this.notifiedConflicts = new Set(conflictPaths)
           if(newConflicts.length) this.showConflictModal(conflictPaths,local,remote)
           const folderName = this.handle.name
-          this.setStatus(folderName+": "+(changed ? changed+" change(s) synced. " : "Up to date. ")+
-            (conflicts ? conflicts+" conflict(s): "+conflictPaths.slice(0,3).join(", ")+(conflicts>3?", ...":"") : "Watching for changes."))
+          this.setStatus(conflicts
+            ? "Conflict: "+conflicts+" file(s) need attention: "+conflictPaths.slice(0,3).join(", ")+(conflicts>3?", ...":"")
+            : folderName+": "+(changed ? changed+" change(s) synced. " : "Up to date. ")+"Watching for changes.")
           completed = true
         }catch(error){
           console.error("[FileEditor.Sync]",error)
