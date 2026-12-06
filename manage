@@ -7,8 +7,10 @@ usage() {
   manage info=80
   manage info=/app/.socket/example.sock
   manage opened=tcp
-  manage reload port=80
-  manage reload sock=/app/.socket/example.sock
+  manage reload=80
+  manage reload=/app/.socket/example.sock
+  manage reload=example
+  manage restart=example
   manage kill=80
   manage kill=/app/.socket/example.sock
   manage create name=explorer cmd=/app/compile/explorer --port 80 workdir=/app/compile
@@ -16,8 +18,10 @@ usage() {
 Kullanım:
   manage info=<PORT|SOCKET_PATH>
   manage opened[=all|tcp|udp|unix]
+  manage reload=<PORT|SOCKET_PATH|SERVICE_NAME>
   manage reload port=<PORT>
   manage reload sock=<SOCKET_PATH>
+  manage restart=<SERVICE_NAME>
   manage kill=<PORT|SOCKET_PATH>
   manage create name=<SERVICE_NAME> cmd=<COMMAND> [ARGS...] [workdir=<DIR>]
 
@@ -353,6 +357,22 @@ cmd_reload() {
   done
 }
 
+cmd_systemd_action() {
+  local action="$1"
+  local service_name="$2"
+
+  if ! command -v systemctl >/dev/null 2>&1; then
+    echo "Hata: '$action' komutu için 'systemctl' aracı gereklidir." >&2
+    return 1
+  fi
+
+  echo "${service_name}.service için systemctl $action çalıştırılıyor..."
+  if ! run_priv systemctl "$action" "${service_name}.service"; then
+    echo "Hata: ${service_name}.service için systemctl $action başarısız oldu." >&2
+    return 1
+  fi
+}
+
 cmd_kill() {
   local target_desc="$1"
   local pids="$2"
@@ -549,14 +569,14 @@ main() {
   local operation="$subcommand"
   local target_arg=""
   local new_style=0
-  if [[ "$subcommand" == info=* || "$subcommand" == kill=* ]]; then
+  if [[ "$subcommand" == info=* || "$subcommand" == kill=* || "$subcommand" == reload=* || "$subcommand" == restart=* ]]; then
     if (( $# != 1 )); then
       usage
     fi
     operation="${subcommand%%=*}"
     target_arg="${subcommand#*=}"
     if [[ -z "$target_arg" ]]; then
-      echo "Hata: '$operation' için port numarası veya socket yolu gereklidir." >&2
+      echo "Hata: '$operation' için bir hedef gereklidir." >&2
       usage
     fi
     new_style=1
@@ -570,12 +590,15 @@ main() {
   local target_desc=""
   local pids=""
   local sock_path=""
+  local target_kind=""
+  local service_name=""
   local remove_sock=0
 
   case "$target_arg" in
     port=*)
       local port proto
       port=$(parse_port "$target_arg")
+      target_kind="port"
       proto="all"
       if (( $# == 3 )); then
         proto=$(parse_proto "$3")
@@ -593,6 +616,7 @@ main() {
       ;;
     sock=*)
       sock_path=$(parse_sock "$target_arg")
+      target_kind="sock"
       if (( $# > 3 )); then
         echo "Hata: 'sock=' için beklenmeyen ek argümanlar." >&2
         usage
@@ -613,10 +637,50 @@ main() {
         if [[ "$target_arg" =~ ^[0-9]+$ ]]; then
           local port
           port=$(parse_port "port=$target_arg")
+          target_kind="port"
           target_desc="Port $port (all)"
           pids=$(get_pids_by_port "$port" all)
+        elif [[ "$target_arg" == */* ]]; then
+          sock_path=$(parse_sock "sock=$target_arg")
+          target_kind="sock"
+          target_desc="Socket $sock_path"
+          pids=$(get_pids_by_sock "$sock_path")
+        elif [[ "$operation" == "reload" || "$operation" == "restart" ]]; then
+          local socket_name socket_candidate unit_state
+          service_name="${target_arg%.service}"
+          service_name="${service_name%.sock}"
+          if [[ ! "$service_name" =~ ^[a-zA-Z0-9][a-zA-Z0-9@._-]*$ ]]; then
+            echo "Hata: Geçersiz servis adı ('$target_arg')." >&2
+            return 1
+          fi
+
+          unit_state=""
+          if command -v systemctl >/dev/null 2>&1; then
+            unit_state=$(systemctl show --property=LoadState --value "${service_name}.service" 2>/dev/null || true)
+          fi
+          if [[ "$unit_state" == "loaded" ]]; then
+            target_kind="service"
+            target_desc="Servis ${service_name}.service"
+          else
+            if ! command -v systemctl >/dev/null 2>&1 && [[ ! -e "/app/.socket/${service_name}.sock" ]]; then
+              echo "Hata: '$target_arg' servisini bulmak için 'systemctl' aracı gereklidir." >&2
+              return 1
+            fi
+            socket_name="$service_name"
+            socket_candidate="/app/.socket/${socket_name}.sock"
+            if [[ -e "$socket_candidate" ]]; then
+              sock_path="$socket_candidate"
+              target_kind="sock"
+              target_desc="Socket $sock_path"
+              pids=$(get_pids_by_sock "$sock_path")
+            else
+              echo "Hata: '$target_arg' adına ait servis veya /app/.socket içindeki socket bulunamadı." >&2
+              return 1
+            fi
+          fi
         else
           sock_path=$(parse_sock "sock=$target_arg")
+          target_kind="sock"
           target_desc="Socket $sock_path"
           pids=$(get_pids_by_sock "$sock_path")
         fi
@@ -632,7 +696,18 @@ main() {
       cmd_info "$target_desc" "$pids"
       ;;
     reload)
-      cmd_reload "$target_desc" "$pids"
+      if [[ "$target_kind" == "service" ]]; then
+        cmd_systemd_action reload "$service_name"
+      else
+        cmd_reload "$target_desc" "$pids"
+      fi
+      ;;
+    restart)
+      if [[ "$target_kind" != "service" ]]; then
+        echo "Hata: restart yalnızca systemd servis adları için desteklenir; port/socket hedefi yeniden başlatılamaz." >&2
+        return 1
+      fi
+      cmd_systemd_action restart "$service_name"
       ;;
     kill)
       cmd_kill "$target_desc" "$pids" "$sock_path" "$remove_sock"
