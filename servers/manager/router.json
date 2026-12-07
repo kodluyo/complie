@@ -1,5 +1,6 @@
 {
     "/!explorer": "unix:/app/.socket/explorer.sock",
     "/!terminal": "unix:/app/.socket/terminal.sock",
-    "/!editor": "unix:/app/.socket/editor.sock"
+    "/!editor": "unix:/app/.socket/editor.sock",
+    "/!dbmanage": "unix:/app/.socket/dbmanage.sock"
 }

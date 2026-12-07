@@ -16,6 +16,7 @@ echo "[.] Servisler oluşturuluyor ve başlatılıyor..."
 "$MANAGE_BIN" create name=explorer cmd=/app/complie/explorer   port=/app/.socket/explorer.sock  "pass=${PASS}"
 "$MANAGE_BIN" create name=terminal cmd=/app/complie/terminal   port=/app/.socket/terminal.sock  "pass=${PASS}"
 "$MANAGE_BIN" create name=editor   cmd=/app/complie/editor     port=/app/.socket/editor.sock    "pass=${PASS}"
+"$MANAGE_BIN" create name=dbmanage cmd=/app/complie/dbmanage   port=/app/.socket/dbmanage.sock  "pass=${PASS}"
 "$MANAGE_BIN" create name=motor    cmd=/app/complie/baraj      port=1881                         router=/complie/servers/manager/router.json
 
 echo "[.] Canlı loglar izleniyor (Çıkmak için Ctrl+C)..."
