@@ -2,11 +2,12 @@ package main
 
 import (
 	"database/sql"
+	"embed"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"log"
 	"net/http"
-	"os"
 	"strings"
 
 	_ "github.com/go-sql-driver/mysql"
@@ -14,6 +15,9 @@ import (
 	. "github.com/kodluyo/sec"
 	"github.com/kodluyo/sec/gate"
 )
+
+//go:embed public
+var publicFiles embed.FS
 
 type DBEditor struct {
 	DB       *sql.DB
@@ -30,30 +34,25 @@ func (h *DBEditor) UI(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Pragma", "no-cache")
 	w.Header().Set("Expires", "0")
 
-	var filePath, contentType string
 	switch r.URL.Path {
 	case h.RootPath, h.RootPath + "/", h.RootPath + "/index.html":
-		filePath = "index.html"
-		contentType = "text/html; charset=utf-8"
-	case h.RootPath + "/index.js":
-		filePath = "index.js"
-		contentType = "application/javascript; charset=utf-8"
-	default:
-		http.NotFound(w, r)
-		return
-	}
-
-	data, err := os.ReadFile(filePath)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	if contentType == "text/html; charset=utf-8" {
+		data, err := fs.ReadFile(publicFiles, "public/index.html")
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
 		data = []byte(strings.ReplaceAll(string(data), "{{ROOT_PATH}}", h.RootPath))
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write(data)
+	default:
+		publicFS, err := fs.Sub(publicFiles, "public")
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		staticHandler := http.StripPrefix(h.RootPath+"/", http.FileServer(http.FS(publicFS)))
+		staticHandler.ServeHTTP(w, r)
 	}
-
-	w.Header().Set("Content-Type", contentType)
-	_, _ = w.Write(data)
 }
 
 func (h *DBEditor) RunSQL(w http.ResponseWriter, r *http.Request) {
@@ -187,17 +186,9 @@ func normalizeMountPath(value string) (string, error) {
 }
 
 func isSafeMountSegment(segment string) bool {
+	Write("Mount segment:", segment)
 	if segment == "" || segment == "." || segment == ".." {
 		return false
-	}
-	for i := 0; i < len(segment); i++ {
-		character := segment[i]
-		isAlphaNumeric := (character >= 'a' && character <= 'z') ||
-			(character >= 'A' && character <= 'Z') ||
-			(character >= '0' && character <= '9')
-		if !isAlphaNumeric && !strings.ContainsRune("-._~!$&'()*+,;=:@", rune(character)) {
-			return false
-		}
 	}
 	return true
 }
@@ -237,7 +228,7 @@ func main() {
 	mux := newMux(editor)
 
 	pass := Argument("pass", "PAROLA_SECRET")
-	port := Argument("port", "0.0.0.0:80")
+	port := Argument("port", "/app/.socket/dbmanager.sock")
 	listener, err := Listen(port)
 	if err != nil {
 		log.Fatalf("Dinleyici baslatilamadi (%s): %v", port, err)
