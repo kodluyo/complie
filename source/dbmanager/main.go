@@ -219,7 +219,7 @@ func main() {
 		log.Fatalf("DB baglanti hatasi: %v", err)
 	}
 
-	mountPath, err := normalizeMountPath(Argument("path", ""))
+	mountPath, err := normalizeMountPath(Argument("path", "/!dbmanager"))
 	if err != nil {
 		log.Fatalf("Gecersiz path parametresi: %v", err)
 	}
