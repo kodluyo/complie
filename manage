@@ -640,21 +640,20 @@ cmd_log() {
   fi
   cmd_show_target_info "$target_kind" "$target_port" "$target_socket" "$pids" "$service_name" || return 1
 
-  local pid service service_units="" process_ids=""
+  local pid service_units="" process_ids=""
+  if [[ "$target_kind" == "service" && -n "$service_name" ]]; then
+    service_units="${service_name}.service"$'\n'
+  fi
+
   for pid in $pids; do
     if [[ ! "$pid" =~ ^[0-9]+$ ]] || (( pid <= 1 )) || ! run_priv kill -0 "$pid" 2>/dev/null; then
       continue
     fi
 
-    service=$(get_service_for_pid "$pid")
-    if [[ -n "$service_name" ]]; then
-      service="${service_name}.service"
+    if [[ "$target_kind" == "service" ]]; then
+      continue
     fi
-    if [[ -n "$service" ]]; then
-      service_units+="$service"$'\n'
-    else
-      process_ids+="$pid"$'\n'
-    fi
+    process_ids+="$pid"$'\n'
   done
 
   local -a journal_args=(-f --no-pager)
@@ -670,6 +669,11 @@ cmd_log() {
     [[ -z "$pid" ]] && continue
     journal_args+=("_PID=$pid")
   done <<< "$process_ids"
+
+  if [[ -z "$service_units" && -z "$process_ids" ]]; then
+    echo "Hata: Günlükleri filtrelemek için geçerli bir servis veya süreç bulunamadı." >&2
+    return 1
+  fi
 
   run_priv journalctl "${journal_args[@]}"
 }
