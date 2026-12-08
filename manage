@@ -15,7 +15,7 @@ usage() {
   manage delete=example
   manage log=example
   manage kill=80
-  manage create name=explorer cmd=/app/compile/explorer --port 80 workdir=/app/compile
+  manage create name=explorer dir=/app/compile cmd=/app/compile/explorer --port 80
 
 Kullanım:
   manage info=<NAME>
@@ -25,7 +25,7 @@ Kullanım:
   manage restart=<NAME>
   manage delete=<NAME>
   manage log=<NAME>
-  manage create name=<SERVICE_NAME> cmd=<COMMAND> [ARGS...] [workdir=<DIR>]
+  manage create name=<SERVICE_NAME> dir=<DIR> cmd=<COMMAND> [ARGS...]
 
   <NAME>: port numarası (0-65000), socket yolu, /app/.socket içindeki socket adı
           veya systemd servis adı. Socket adı servis adından önce aranır.
@@ -781,19 +781,15 @@ systemd_escape_exec() {
 }
 
 cmd_create() {
-  if (( $# < 2 )); then
-    echo "Hata: 'create' için name=<servis_adi> ve cmd=<komut> parametreleri gereklidir." >&2
+  if (( $# < 3 )); then
+    echo "Hata: 'create' için name=<servis_adi>, dir=<dizin> ve cmd=<komut> parametreleri gereklidir." >&2
     usage
   fi
 
-  if ! command -v systemctl >/dev/null 2>&1; then
-    echo "Hata: 'systemctl' bulunamadı. Bu sistem systemd kullanmıyor olabilir." >&2
-    return 1
-  fi
-
   local name_arg="$1"
-  local cmd_arg="$2"
-  shift 2
+  local dir_arg="$2"
+  local cmd_arg="$3"
+  shift 3
 
   if [[ ! "$name_arg" =~ ^name=(.+)$ ]]; then
     echo "Hata: Geçersiz name parametresi ('$name_arg'). Beklenen biçim: name=explorer" >&2
@@ -801,11 +797,22 @@ cmd_create() {
   fi
   local raw_name="${BASH_REMATCH[1]}"
 
+  if [[ ! "$dir_arg" =~ ^dir=(.+)$ ]]; then
+    echo "Hata: Geçersiz dir parametresi ('$dir_arg'). Beklenen biçim: dir=/app/compile" >&2
+    exit 1
+  fi
+  local dir="${BASH_REMATCH[1]}"
+
   if [[ ! "$cmd_arg" =~ ^cmd=(.+)$ ]]; then
     echo "Hata: Geçersiz cmd parametresi ('$cmd_arg'). Beklenen biçim: cmd=/app/compile/explorer" >&2
     exit 1
   fi
   local first_cmd="${BASH_REMATCH[1]}"
+
+  if ! command -v systemctl >/dev/null 2>&1; then
+    echo "Hata: 'systemctl' bulunamadı. Bu sistem systemd kullanmıyor olabilir." >&2
+    return 1
+  fi
 
   local service_name="${raw_name%.service}"
   if [[ -z "$service_name" || ! "$service_name" =~ ^[a-zA-Z0-9@._-]+$ ]]; then
@@ -813,20 +820,7 @@ cmd_create() {
     return 1
   fi
 
-  local workdir=""
-  local exec_args=()
-  local arg
-  for arg in "$@"; do
-    if [[ "$arg" =~ ^workdir=(.+)$ ]]; then
-      workdir="${BASH_REMATCH[1]}"
-    else
-      exec_args+=("$arg")
-    fi
-  done
-
-  if [[ -z "$workdir" ]]; then
-    workdir="$(dirname "$first_cmd")"
-  fi
+  local exec_args=("$@")
 
   local exec_cmd
   if (( ${#exec_args[@]} > 0 )); then
@@ -847,7 +841,7 @@ After=network-online.target
 Type=simple
 User=root
 Group=root
-WorkingDirectory=${workdir}
+WorkingDirectory=${dir}
 ExecStart=${exec_cmd}
 ExecReload=/bin/kill -HUP \$MAINPID
 Restart=on-failure
