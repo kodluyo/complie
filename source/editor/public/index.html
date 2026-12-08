@@ -351,6 +351,21 @@
       color:#fbbf24;
       overflow-wrap:anywhere;
     }
+    .FileEditor-Sync-Name-Path{
+      overflow-wrap:anywhere;
+      font-family:monospace;
+    }
+    .FileEditor-Sync-Name-Input{
+      box-sizing:border-box;
+      width:100%;
+      margin:.4em 0;
+      padding:.5em;
+      border:1px solid #888;
+      border-radius:.2em;
+      color:inherit;
+      background:#1e1e1e;
+      font:inherit;
+    }
     .FileEditor-Sync-Conflict-Actions{
       display:flex;
       justify-content:flex-end;
@@ -690,6 +705,8 @@
       timer:null,
       running:false,
       stopRequested:false,
+      stopMessage:null,
+      nameIssues:new Map(),
       notifiedConflicts:new Set(),
       lastConflictPaths:[],
       lastLocalSnapshot:null,
@@ -1095,10 +1112,96 @@
       ensureLocalDirectory:async function(relative){
         let directory = this.handle
         if(!relative) return directory
-        for(const part of relative.split("/")){
-          directory = await directory.getDirectoryHandle(part,{create:true})
+        const parts = relative.split("/")
+        let current = ""
+        for(const part of parts){
+          current = current ? current+"/"+part : part
+          try{
+            directory = await directory.getDirectoryHandle(part,{create:true})
+          }catch(error){
+            throw this.localPathError("create folder",current,error)
+          }
         }
         return directory
+      },
+      localPathError:function(action,relative,error){
+        const reason = error && error.message ? error.message : String(error)
+        const wrapped = new Error("Cannot "+action+" local path \""+relative+"\": "+reason)
+        if(error && error.name=="TypeError" && /name is not allowed/i.test(reason)){
+          wrapped.code = "LOCAL_NAME_NOT_ALLOWED"
+        }
+        return wrapped
+      },
+      showLocalNameDialog:function(issues){
+        const dialog = document.getElementById("FileEditor-Sync-Name-Dialog")
+        const path = issues.keys().next().value
+        if(!path){
+          dialog.dataset.path = ""
+          if(dialog.open) dialog.close()
+          return
+        }
+        if(dialog.open && dialog.dataset.path==path) return
+        dialog.dataset.path = path
+        const fileName = path.substring(path.lastIndexOf("/")+1)
+        const suggestedName = fileName
+          .replace(/^~+/,"")
+          .replace(/[<>:"/\\|?*\u0000-\u001f]/g,"_")
+          .replace(/[. ]+$/,"")
+        const input = document.getElementById("FileEditor-Sync-Name-Input")
+        input.value = suggestedName && !/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(suggestedName)
+          ? suggestedName
+          : "_"+(suggestedName || "renamed-file")
+        document.getElementById("FileEditor-Sync-Name-Path").textContent = path
+        document.getElementById("FileEditor-Sync-Name-Status").textContent =
+          issues.get(path)+" Other files continue syncing; sync will remain blocked until this name is fixed."
+        if(!dialog.open) dialog.showModal()
+        input.focus()
+        input.select()
+      },
+      renameLocalNameIssue:async function(){
+        const dialog = document.getElementById("FileEditor-Sync-Name-Dialog")
+        const path = dialog.dataset.path
+        if(!path || !this.nameIssues.has(path)) return
+        if(this.running){
+          document.getElementById("FileEditor-Sync-Name-Status").textContent = "Wait for the current sync operation to finish."
+          return
+        }
+        const input = document.getElementById("FileEditor-Sync-Name-Input")
+        const name = input.value.trim()
+        if(!name || name=="." || name==".." || /[\\/<>:"|?*\u0000-\u001f]/.test(name) ||
+          /[. ]$/.test(name) || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(name)){
+          document.getElementById("FileEditor-Sync-Name-Status").textContent =
+            "Enter a Windows-compatible name without path separators."
+          input.focus()
+          return
+        }
+        if(name==path.substring(path.lastIndexOf("/")+1)){
+          document.getElementById("FileEditor-Sync-Name-Status").textContent =
+            "Enter a different name to continue."
+          input.focus()
+          return
+        }
+        const button = document.getElementById("FileEditor-Sync-Name-Submit")
+        const stopButton = document.getElementById("FileEditor-Sync-Name-Stop")
+        const parent = path.substring(0,path.lastIndexOf("/"))
+        const target = parent ? parent+"/"+name : name
+        let renamed = false
+        this.running = true
+        button.disabled = true
+        stopButton.disabled = true
+        try{
+          await this.api("mv",[this.remotePath(path),this.remotePath(target)])
+          await FileEditor.reload()
+          renamed = true
+        }catch(error){
+          console.error("[FileEditor.Sync.renameLocalNameIssue]",error)
+          document.getElementById("FileEditor-Sync-Name-Status").textContent = "Rename failed: "+error.message
+        }finally{
+          this.running = false
+          button.disabled = false
+          stopButton.disabled = false
+        }
+        if(renamed) await this.syncOnce()
       },
       localParent:async function(relative,create){
         const parts = relative.split("/")
@@ -1106,13 +1209,26 @@
         const parent = await this.ensureLocalDirectory(create ? parts.join("/") : "")
         let directory = parent
         if(!create){
-          for(const part of parts) directory = await directory.getDirectoryHandle(part)
+          let current = ""
+          for(const part of parts){
+            current = current ? current+"/"+part : part
+            try{
+              directory = await directory.getDirectoryHandle(part)
+            }catch(error){
+              throw this.localPathError("access folder",current,error)
+            }
+          }
         }
         return {directory,name}
       },
       writeLocal:async function(relative,blob){
         const parent = await this.localParent(relative,true)
-        const handle = await parent.directory.getFileHandle(parent.name,{create:true})
+        let handle
+        try{
+          handle = await parent.directory.getFileHandle(parent.name,{create:true})
+        }catch(error){
+          throw this.localPathError("create file",relative,error)
+        }
         const writable = await handle.createWritable()
         try{
           await writable.write(blob)
@@ -1183,6 +1299,8 @@
           let remoteChanged = false
           let conflicts = 0
           const conflictPaths = []
+          const localNameIssues = new Map()
+          const previousNameIssues = this.nameIssues
           const next = Object.assign(Object.create(null),previous)
           const invalidateSignature = function(relative,side){
             if(!next[relative]) return
@@ -1193,6 +1311,8 @@
           }
 
           for(const relative of paths){
+            if(Array.from(localNameIssues.keys()).some(path=>relative.startsWith(path+"/"))) continue
+            try{
             const before = previous[relative]
             const localEntry = local.get(relative)
             const remoteEntry = remote.get(relative)
@@ -1337,7 +1457,13 @@
                 changed++
               }
             }else if(remoteEntry){
-              if(!before){
+              if(previousNameIssues.has(relative)){
+                const blob = await this.download(relative)
+                await this.writeLocal(relative,blob)
+                invalidateSignature(relative,"local")
+                this.refreshEditor(relative,await blob.text())
+                changed++
+              }else if(!before){
                 await this.writeLocal(relative,await this.download(relative))
                 changed++
               }else if(before.hash && remoteHash==before.hash){
@@ -1366,6 +1492,10 @@
                 changed++
               }
             }
+            }catch(error){
+              if(error.code!="LOCAL_NAME_NOT_ALLOWED") throw error
+              localNameIssues.set(relative,error.message)
+            }
           }
 
           this.baseline = next
@@ -1374,13 +1504,23 @@
           this.lastLocalSnapshot = local
           this.lastRemoteSnapshot = remote
           const newConflicts = conflictPaths.filter(path=>!this.notifiedConflicts.has(path))
-          this.notifiedConflicts = new Set(conflictPaths)
-          if(newConflicts.length) this.showConflictModal(conflictPaths,local,remote)
           const folderName = this.handle.name
-          this.setStatus(conflicts
-            ? "Conflict: "+conflicts+" file(s) need attention: "+conflictPaths.slice(0,3).join(", ")+(conflicts>3?", ...":"")
-            : folderName+": "+(changed ? changed+" change(s) synced. " : "Up to date. ")+"Watching for changes.")
-          completed = true
+          this.nameIssues = localNameIssues
+          if(localNameIssues.size){
+            const conflictDialog = document.getElementById("FileEditor-Sync-Conflict-Dialog")
+            if(conflictDialog.open) conflictDialog.close()
+            this.showLocalNameDialog(localNameIssues)
+            const firstPath = localNameIssues.keys().next().value
+            this.setStatus("Sync waiting for a compatible name: "+firstPath+". Other files continue syncing.")
+          }else{
+            this.showLocalNameDialog(localNameIssues)
+            this.notifiedConflicts = new Set(conflictPaths)
+            if(newConflicts.length) this.showConflictModal(conflictPaths,local,remote)
+            this.setStatus(conflicts
+              ? "Conflict: "+conflicts+" file(s) need attention: "+conflictPaths.slice(0,3).join(", ")+(conflicts>3?", ...":"")
+              : folderName+": "+(changed ? changed+" change(s) synced. " : "Up to date. ")+"Watching for changes.")
+            completed = true
+          }
         }catch(error){
           console.error("[FileEditor.Sync]",error)
           this.setStatus("Sync error: "+error.message)
@@ -1393,6 +1533,12 @@
             this.handle = null
             this.stopRequested = false
             if(this.button) this.button.textContent = "Sync"
+            const nameDialog = document.getElementById("FileEditor-Sync-Name-Dialog")
+            if(nameDialog.open) nameDialog.close()
+            this.nameIssues = new Map()
+            this.setIndicator("idle")
+            if(this.stopMessage) this.setStatus(this.stopMessage)
+            this.stopMessage = null
           }
         }
       },
@@ -1410,7 +1556,9 @@
           const permission = await handle.requestPermission({mode:"readwrite"})
           if(permission!="granted") throw new Error("Read/write permission was not granted.")
           this.baseline = Object.create(null)
+          this.nameIssues = new Map()
           this.stopRequested = false
+          this.stopMessage = null
           this.notifiedConflicts = new Set()
           this.lastConflictPaths = []
           this.lastLocalSnapshot = null
@@ -1430,6 +1578,7 @@
         this.timer = null
         if(this.running){
           this.stopRequested = true
+          this.stopMessage = message || "Sync stopped."
           if(this.button) this.button.textContent = "Stopping..."
           if(message) this.setStatus(message)
           return
@@ -1437,7 +1586,9 @@
         this.handle = null
         this.stopRequested = false
         if(this.button) this.button.textContent = "Sync"
+        this.setIndicator("idle")
         if(message) this.setStatus(message)
+        this.stopMessage = null
       }
     }
 
@@ -1474,6 +1625,18 @@
       })
       conflictDialog.addEventListener("click",function(event){
         if(event.target===conflictDialog) closeConflictDialog()
+      })
+      const nameDialog = document.getElementById("FileEditor-Sync-Name-Dialog")
+      nameDialog.addEventListener("cancel",function(event){
+        event.preventDefault()
+      })
+      document.getElementById("FileEditor-Sync-Name-Form").addEventListener("submit",function(event){
+        event.preventDefault()
+        FileEditor.Sync.renameLocalNameIssue()
+      })
+      document.getElementById("FileEditor-Sync-Name-Stop").addEventListener("click",function(){
+        FileEditor.Sync.stop("Sync stopped. Rename the item and start sync again.")
+        if(nameDialog.open) nameDialog.close()
       })
       const diffDialog = document.getElementById("FileEditor-Sync-Diff-Dialog")
       const closeDiffDialog = function(){
@@ -2021,6 +2184,21 @@ FileEditor.createIframe = function(parent){
   <div class="FileEditor-Sync-Conflict-Actions">
     <button id="FileEditor-Sync-Conflict-Close" class="FileEditor-OpenButton" type="button">Close</button>
   </div>
+</dialog>
+
+<dialog id="FileEditor-Sync-Name-Dialog" class="FileEditor-Sync-Conflict-Dialog" aria-labelledby="FileEditor-Sync-Name-Title" aria-describedby="FileEditor-Sync-Name-Description">
+  <h2 id="FileEditor-Sync-Name-Title">A file name is not supported locally</h2>
+  <p id="FileEditor-Sync-Name-Description">This name cannot be created in the selected local folder. Rename the item on the editor/server to a Windows-compatible name. Other files continue syncing, but sync will remain blocked until all unsupported names are fixed.</p>
+  <p id="FileEditor-Sync-Name-Path" class="FileEditor-Sync-Name-Path"></p>
+  <form id="FileEditor-Sync-Name-Form">
+    <label for="FileEditor-Sync-Name-Input">New file or folder name</label>
+    <input id="FileEditor-Sync-Name-Input" class="FileEditor-Sync-Name-Input" type="text" autocomplete="off" required>
+    <p id="FileEditor-Sync-Name-Status" class="FileEditor-Sync-Diff-Status" role="status"></p>
+    <div class="FileEditor-Sync-Conflict-Actions">
+      <button id="FileEditor-Sync-Name-Stop" class="FileEditor-OpenButton" type="button">Stop sync</button>
+      <button id="FileEditor-Sync-Name-Submit" class="FileEditor-OpenButton" type="submit">Rename and retry sync</button>
+    </div>
+  </form>
 </dialog>
 
 <dialog id="FileEditor-Sync-Diff-Dialog" class="FileEditor-Sync-Conflict-Dialog" aria-labelledby="FileEditor-Sync-Diff-Title">
