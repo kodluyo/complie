@@ -29,7 +29,7 @@ Kullanım:
 
   <NAME>: port numarası (0-65000), socket yolu, /app/.socket içindeki socket adı
           veya systemd servis adı. Socket adı servis adından önce aranır.
-  info/log: APP, PID, SER, RUN, USE, MEM ve CPU bilgilerini gösterir.
+  info/log: APP, EXE, PID, SER, RUN, USE, MEM ve CPU bilgilerini gösterir.
   log ayrıca ilgili journal kayıtlarını canlı takip eder.
 
 EOF
@@ -351,13 +351,26 @@ get_service_status() {
   echo "$status"
 }
 
+get_service_fragment_path() {
+  local unit="$1"
+  local fragment
+
+  if ! fragment=$(systemctl show --property=FragmentPath --value "$unit" 2>/dev/null) || [[ -z "$fragment" ]]; then
+    echo "Hata: $unit servis dosyasının yolu alınamadı." >&2
+    return 1
+  fi
+  echo "$fragment"
+}
+
 print_stopped_service_info() {
   local service_name="$1"
   local unit="${service_name}.service"
-  local status
+  local status fragment
 
   status=$(get_service_status "$unit") || return 1
+  fragment=$(get_service_fragment_path "$unit") || return 1
   echo "APP: -"
+  echo "EXE: $fragment"
   echo "PID: -"
   echo "SER: $unit"
   echo "RUN: $status"
@@ -384,7 +397,7 @@ cmd_show_target_info() {
     return 1
   fi
 
-  local pid app service status uses target_use stats cpu rss_kb memory_mb printed=0
+  local pid app exe service status uses target_use stats cpu rss_kb memory_mb printed=0
   for pid in $pids; do
     if [[ ! "$pid" =~ ^[0-9]+$ ]] || (( pid <= 1 )) || ! run_priv kill -0 "$pid" 2>/dev/null; then
       continue
@@ -398,8 +411,10 @@ cmd_show_target_info() {
     fi
     if [[ -n "$service" ]]; then
       status=$(get_service_status "$service") || return 1
+      exe=$(get_service_fragment_path "$service") || return 1
     else
       status="systemd servisi değil"
+      exe="-"
     fi
 
     if ! stats=$(LC_ALL=C ps -p "$pid" -o %cpu=,rss=); then
@@ -423,6 +438,7 @@ cmd_show_target_info() {
     uses=$(printf '%s\n%s\n' "$uses" "$target_use" | sort_listener_uses)
 
     echo "APP: $app"
+    echo "EXE: $exe"
     echo "PID: $pid"
     echo "SER: ${service:--}"
     echo "RUN: $status"
@@ -824,6 +840,10 @@ cmd_create() {
     return 1
   fi
 
+  local unit="${service_name}.service"
+  local existing_load_state
+  existing_load_state=$(systemctl show --property=LoadState --value "$unit" 2>/dev/null || true)
+
   local exec_args=("$@")
 
   local exec_cmd
@@ -863,9 +883,15 @@ EOF
   echo "systemd yapılandırması yenileniyor..."
   run_priv systemctl daemon-reload
 
-  echo "Servis etkinleştiriliyor ve başlatılıyor: ${service_name}.service"
-  run_priv systemctl enable --now "${service_name}.service"
-  run_priv systemctl status "${service_name}.service" --no-pager || true
+  if [[ "$existing_load_state" == "loaded" ]]; then
+    echo "Mevcut servis etkinleştiriliyor ve yeniden başlatılıyor: $unit"
+    run_priv systemctl enable "$unit"
+    run_priv systemctl restart "$unit"
+  else
+    echo "Servis etkinleştiriliyor ve başlatılıyor: $unit"
+    run_priv systemctl enable --now "$unit"
+  fi
+  run_priv systemctl status "$unit" --no-pager || true
 }
 
 main() {
