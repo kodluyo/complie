@@ -209,7 +209,7 @@ func newMux(editor *DBEditor) *http.ServeMux {
 }
 
 func main() {
-	db, err := sql.Open("mysql", "master:master@tcp(127.0.0.1:3306)/")
+	db, err := sql.Open("mysql", "master:master@unix(/var/run/mysqld/mysqld.sock)/")
 	if err != nil {
 		log.Fatal(err)
 	}
