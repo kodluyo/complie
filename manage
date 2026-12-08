@@ -351,6 +351,23 @@ get_service_status() {
   echo "$status"
 }
 
+print_stopped_service_info() {
+  local service_name="$1"
+  local unit="${service_name}.service"
+  local status
+
+  status=$(get_service_status "$unit") || return 1
+  echo "APP: -"
+  echo "PID: -"
+  echo "SER: $unit"
+  echo "RUN: $status"
+  echo "USE:"
+  echo "  -"
+  echo "MEM: -"
+  echo "CPU: -"
+  echo "-------------------------------------"
+}
+
 cmd_show_target_info() {
   local target_kind="$1"
   local target_port="$2"
@@ -359,6 +376,10 @@ cmd_show_target_info() {
   local service_name="$5"
 
   if [[ -z "$pids" ]]; then
+    if [[ "$target_kind" == "service" && -n "$service_name" ]]; then
+      print_stopped_service_info "$service_name"
+      return
+    fi
     echo "Hata: Hedef için çalışan bir süreç bulunamadı." >&2
     return 1
   fi
@@ -420,6 +441,10 @@ cmd_show_target_info() {
   done
 
   if (( printed == 0 )); then
+    if [[ "$target_kind" == "service" && -n "$service_name" ]]; then
+      print_stopped_service_info "$service_name"
+      return
+    fi
     echo "Hata: Hedef için çalışan bir süreç bulunamadı." >&2
     return 1
   fi
