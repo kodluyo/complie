@@ -13,11 +13,11 @@ if [[ ! -x "$MANAGE_BIN" ]]; then
 fi
 
 echo "[.] Servisler oluşturuluyor ve başlatılıyor..."
-"$MANAGE_BIN" create name=explorer   cmd=/app/complie/explorer   port=/app/.socket/explorer.sock    "pass=${PASS}"
-"$MANAGE_BIN" create name=terminal   cmd=/app/complie/terminal   port=/app/.socket/terminal.sock    "pass=${PASS}"
-"$MANAGE_BIN" create name=editor     cmd=/app/complie/editor     port=/app/.socket/editor.sock      "pass=${PASS}"
-"$MANAGE_BIN" create name=dbmanager  cmd=/app/complie/dbmanager  port=/app/.socket/dbmanager.sock   "pass=${PASS}"
-"$MANAGE_BIN" create name=motor      cmd=/app/complie/baraj      port=1881                          router=/complie/servers/manager/router.json
+"$MANAGE_BIN" create name=explorer   dir=/app/complie/ cmd=/app/complie/explorer   port=/app/.socket/explorer.sock    "pass=${PASS}"
+"$MANAGE_BIN" create name=terminal   dir=/app/complie/ cmd=/app/complie/terminal   port=/app/.socket/terminal.sock    "pass=${PASS}"
+"$MANAGE_BIN" create name=editor     dir=/app/complie/ cmd=/app/complie/editor     port=/app/.socket/editor.sock      "pass=${PASS}"
+"$MANAGE_BIN" create name=dbmanager  dir=/app/complie/ cmd=/app/complie/dbmanager  port=/app/.socket/dbmanager.sock   "pass=${PASS}"
+"$MANAGE_BIN" create name=motor      dir=/app/complie/ cmd=/app/complie/baraj      port=1881                          router=/complie/servers/manager/router.json
 
 echo "[.] Canlı loglar izleniyor (Çıkmak için Ctrl+C)..."
 if command -v sudo >/dev/null 2>&1 && (( EUID != 0 )); then
