@@ -38,28 +38,28 @@ func (h *DBEditor) ExportTables(w http.ResponseWriter, r *http.Request) {
 	var request ExportRequest
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
 	if err := decoder.Decode(&request); err != nil {
-		http.Error(w, "invalid export request", http.StatusBadRequest)
+		writeHTTPError(w, http.StatusBadRequest, "invalid export request")
 		return
 	}
 
 	request.Format = strings.ToLower(strings.TrimSpace(request.Format))
 	if !isSafeIdent(request.DB) || len(request.Tables) == 0 {
-		http.Error(w, "database and at least one table are required", http.StatusBadRequest)
+		writeHTTPError(w, http.StatusBadRequest, "database and at least one table are required")
 		return
 	}
 	if request.Format != "sql" && request.Format != "json" {
-		http.Error(w, "format must be sql or json", http.StatusBadRequest)
+		writeHTTPError(w, http.StatusBadRequest, "format must be sql or json")
 		return
 	}
 
 	conn, err := h.DB.Conn(r.Context())
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeHTTPError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	defer conn.Close()
 	if _, err := conn.ExecContext(r.Context(), "USE "+quoteMySQLIdentifier(request.DB)); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		writeHTTPError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -67,7 +67,7 @@ func (h *DBEditor) ExportTables(w http.ResponseWriter, r *http.Request) {
 	seenTables := make(map[string]bool, len(request.Tables))
 	for _, tableName := range request.Tables {
 		if tableName == "" || strings.ContainsRune(tableName, 0) || seenTables[tableName] {
-			http.Error(w, "invalid or duplicate table name", http.StatusBadRequest)
+			writeHTTPError(w, http.StatusBadRequest, "invalid or duplicate table name")
 			return
 		}
 		seenTables[tableName] = true
@@ -80,17 +80,17 @@ func (h *DBEditor) ExportTables(w http.ResponseWriter, r *http.Request) {
 			tableName,
 		).Scan(&tableType)
 		if err != nil {
-			http.Error(w, "could not read table "+tableName+": "+err.Error(), http.StatusBadRequest)
+			writeHTTPError(w, http.StatusBadRequest, "could not read table "+tableName+": "+err.Error())
 			return
 		}
 		if tableType != "BASE TABLE" {
-			http.Error(w, "only base tables can be exported: "+tableName, http.StatusBadRequest)
+			writeHTTPError(w, http.StatusBadRequest, "only base tables can be exported: "+tableName)
 			return
 		}
 
 		table, err := readExportTable(r.Context(), conn, tableName, request.IncludeData)
 		if err != nil {
-			http.Error(w, "could not export table "+tableName+": "+err.Error(), http.StatusBadRequest)
+			writeHTTPError(w, http.StatusBadRequest, "could not export table "+tableName+": "+err.Error())
 			return
 		}
 		tables = append(tables, table)
@@ -108,7 +108,7 @@ func (h *DBEditor) ExportTables(w http.ResponseWriter, r *http.Request) {
 			Tables:      tables,
 		}, "", "  ")
 		if err != nil {
-			http.Error(w, "could not encode export: "+err.Error(), http.StatusInternalServerError)
+			writeHTTPError(w, http.StatusInternalServerError, "could not encode export: "+err.Error())
 			return
 		}
 		body = append(body, '\n')

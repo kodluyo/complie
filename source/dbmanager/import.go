@@ -42,21 +42,21 @@ func (h *DBEditor) ImportTables(w http.ResponseWriter, r *http.Request) {
 	database := r.URL.Query().Get("db")
 	format := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("format")))
 	if !isSafeIdent(database) {
-		http.Error(w, "invalid database name", http.StatusBadRequest)
+		writeHTTPError(w, http.StatusBadRequest, "invalid database name")
 		return
 	}
 	if format != "json" && format != "sql" {
-		http.Error(w, "format must be json or sql", http.StatusBadRequest)
+		writeHTTPError(w, http.StatusBadRequest, "format must be json or sql")
 		return
 	}
 
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxImportSize))
 	if err != nil {
-		http.Error(w, "could not read import file: "+err.Error(), http.StatusBadRequest)
+		writeHTTPError(w, http.StatusBadRequest, "could not read import file: "+err.Error())
 		return
 	}
 	if len(body) == 0 {
-		http.Error(w, "import file is empty", http.StatusBadRequest)
+		writeHTTPError(w, http.StatusBadRequest, "import file is empty")
 		return
 	}
 
@@ -67,24 +67,24 @@ func (h *DBEditor) ImportTables(w http.ResponseWriter, r *http.Request) {
 		plan, err = planSQLImport(string(body))
 	}
 	if err != nil {
-		http.Error(w, "invalid import file: "+err.Error(), http.StatusBadRequest)
+		writeHTTPError(w, http.StatusBadRequest, "invalid import file: "+err.Error())
 		return
 	}
 
 	conn, err := h.DB.Conn(r.Context())
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeHTTPError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	defer conn.Close()
 	if _, err := conn.ExecContext(r.Context(), "USE "+quoteMySQLIdentifier(database)); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		writeHTTPError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
 	result, err := applyImportPlan(r.Context(), conn, plan)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		writeHTTPError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	writeJSON(w, map[string]any{

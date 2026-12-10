@@ -5,15 +5,18 @@ import (
 	"embed"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 
 	_ "github.com/go-sql-driver/mysql"
 
 	. "github.com/kodluyo/sec"
 	"github.com/kodluyo/sec/gate"
+	"github.com/kodluyo/sec/ser"
 )
 
 //go:embed public
@@ -38,7 +41,7 @@ func (h *DBEditor) UI(w http.ResponseWriter, r *http.Request) {
 	case h.RootPath, h.RootPath + "/", h.RootPath + "/index.html":
 		data, err := fs.ReadFile(publicFiles, "public/index.html")
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			writeHTTPError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
 		data = []byte(strings.ReplaceAll(string(data), "{{ROOT_PATH}}", h.RootPath))
@@ -47,7 +50,7 @@ func (h *DBEditor) UI(w http.ResponseWriter, r *http.Request) {
 	default:
 		publicFS, err := fs.Sub(publicFiles, "public")
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			writeHTTPError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
 		staticHandler := http.StripPrefix(h.RootPath+"/", http.FileServer(http.FS(publicFS)))
@@ -58,24 +61,24 @@ func (h *DBEditor) UI(w http.ResponseWriter, r *http.Request) {
 func (h *DBEditor) RunSQL(w http.ResponseWriter, r *http.Request) {
 	var req QueryRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.SQL) == "" {
-		http.Error(w, "sql query is required", http.StatusBadRequest)
+		writeHTTPError(w, http.StatusBadRequest, "sql query is required")
 		return
 	}
 
 	conn, err := h.DB.Conn(r.Context())
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeHTTPError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	defer conn.Close()
 
 	if req.DB != "" {
 		if !isSafeIdent(req.DB) {
-			http.Error(w, "invalid database name", http.StatusBadRequest)
+			writeHTTPError(w, http.StatusBadRequest, "invalid database name")
 			return
 		}
 		if _, err := conn.ExecContext(r.Context(), fmt.Sprintf("USE `%s`", req.DB)); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			writeHTTPError(w, http.StatusBadRequest, err.Error())
 			return
 		}
 	}
@@ -91,20 +94,20 @@ func (h *DBEditor) RunSQL(w http.ResponseWriter, r *http.Request) {
 	if isReadQuery {
 		rows, err := conn.QueryContext(r.Context(), sqlText)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			writeHTTPError(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		defer rows.Close()
 
 		cols, err := rows.Columns()
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			writeHTTPError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
 
 		result, err := scanRowsToMaps(rows, cols)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			writeHTTPError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
 		writeJSON(w, map[string]any{
@@ -118,7 +121,7 @@ func (h *DBEditor) RunSQL(w http.ResponseWriter, r *http.Request) {
 
 	res, err := conn.ExecContext(r.Context(), sqlText)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		writeHTTPError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	affected, _ := res.RowsAffected()
@@ -198,6 +201,13 @@ func writeJSON(w http.ResponseWriter, data any) {
 	_ = json.NewEncoder(w).Encode(data)
 }
 
+func writeHTTPError(w http.ResponseWriter, status int, message string) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(status)
+	Write("HTTP Error:", status, message)
+	_, _ = io.WriteString(w, ser.ErrorPage(strconv.Itoa(status), message, "[k_] DB Manager"))
+}
+
 func newMux(editor *DBEditor) *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET "+editor.RootPath, editor.UI)
@@ -205,6 +215,9 @@ func newMux(editor *DBEditor) *http.ServeMux {
 	mux.HandleFunc("POST "+editor.RootPath+"/api/db/query", editor.RunSQL)
 	mux.HandleFunc("POST "+editor.RootPath+"/api/db/export", editor.ExportTables)
 	mux.HandleFunc("POST "+editor.RootPath+"/api/db/import", editor.ImportTables)
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		writeHTTPError(w, http.StatusNotFound, "404 page not found")
+	})
 	return mux
 }
 
@@ -225,23 +238,25 @@ func main() {
 	}
 	rootPath := mountPath + "/root"
 	editor := &DBEditor{DB: db, RootPath: rootPath}
-	mux := newMux(editor)
-
 	pass := Argument("pass", "PAROLA_SECRET")
 	port := Argument("port", "/app/.socket/dbmanager.sock")
-	listener, err := Listen(port)
+	srv, mux, err := ser.Listen(port)
 	if err != nil {
 		log.Fatalf("Dinleyici baslatilamadi (%s): %v", port, err)
 	}
 
+	routes := newMux(editor)
 	securityGate := gate.NewGate(mountPath, pass)
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if securityGate.Check(w, r) {
 			return
 		}
-		mux.ServeHTTP(w, r)
+		routes.ServeHTTP(w, r)
 	})
+	mux.Handle("/", handler)
 
 	Write("DB editor listening on", port)
-	log.Fatal(http.Serve(listener, handler))
+	if err := srv.Start(); err != nil {
+		log.Fatalf("Sunucu hatasi: %v", err)
+	}
 }
