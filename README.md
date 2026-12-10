@@ -10,7 +10,7 @@ curl -fsSL https://kodluyo.github.io/complie/full.sh | sh
 Install:
 
 ```
-curl -fsSL https://kodluyo.github.io/complie/install.sh | sh;
+curl -fsSL https://kodluyo.github.io/complie/download.sh | sh;
 sudo /complie/servers/manager/install;
 sudo /complie/servers/manager/start;
 

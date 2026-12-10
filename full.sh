@@ -1,6 +1,6 @@
 sudo apt update
 sudo apt install curl unzip -y
-curl -fsSL https://kodluyo.github.io/complie/install.sh | sh
+curl -fsSL https://kodluyo.github.io/complie/download.sh | sh
 
 
 sudo /complie/install/php
