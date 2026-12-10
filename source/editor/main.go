@@ -27,6 +27,7 @@ import (
 
 	. "github.com/kodluyo/sec"
 	"github.com/kodluyo/sec/gate"
+	"github.com/kodluyo/sec/ser"
 )
 
 type server struct {
@@ -111,27 +112,22 @@ func main() {
 		path: mountPath,
 	}
 
-	mux := http.NewServeMux()
-	mux.Handle("/", s)
-
-	httpServer := &http.Server{
-		Handler:           mux,
+	srv, mux, err := ser.Listen(port, ser.ServerConfig{
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       2 * time.Minute,
 		WriteTimeout:      2 * time.Minute,
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    1 << 20,
-	}
-
-	listener, err := Listen(port)
+	})
 	if err != nil {
 		log.Fatalf("[X] Sunucu başlatılamadı (%s): %v", port, err)
 	}
+	mux.Handle("/", s)
 
-	log.Printf("[+] Sunucu başlatıldı: %s", listener.Addr().String())
+	log.Printf("[+] Sunucu başlatıldı: %s", srv.Addr().String())
 	log.Printf("    Path: %s", s.path)
 	log.Printf("    pass: %s", pass)
-	if err := httpServer.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	if err := srv.Start(); err != nil {
 		log.Fatalf("[X] Sunucu hatası: %v", err)
 	}
 }
@@ -1170,5 +1166,7 @@ func writeError(w http.ResponseWriter, status int, message string) {
 }
 
 func writeHTTPError(w http.ResponseWriter, status int, message string) {
-	http.Error(w, message+"\nExplorer", status)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(status)
+	_, _ = io.WriteString(w, ser.ErrorPage(strconv.Itoa(status), message, "[k_] Editor"))
 }
