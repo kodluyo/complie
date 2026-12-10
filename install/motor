@@ -1,4 +1,4 @@
 #!/bin/bash
 sh /complie/lib/message.sh light "MOTOR"
 cd /complie/source/motor
-sudo /complie/build
+sudo /complie/build "$@"

@@ -1,0 +1,85 @@
+# ⚙️ Motor - Go Reverse Proxy
+
+Go'nun standart HTTP reverse proxy altyapısını kullanan; TCP ve Unix socket backend'lerine yönlendirme ve atomik rota güncelleme sağlayan minimalist bir Core Proxy / API Gateway çözümüdür.
+
+---
+
+## 📂 Konfigürasyon (`router.json`)
+
+Yönlendirme kurallarınızı aynı dizindeki `router.json` dosyasından yönetebilirsiniz. Hem **TCP** portları hem de **Unix Domain Socket** desteklenir:
+
+```json
+{
+  "app.example.com": "tcp:4002",
+  "test.example.com,test2.example.com": "unix:/var/run/test.sock",
+  "app.example.com/hello": "tcp:4003",
+  "/explorer": "tcp:4001"
+}
+
+```
+
+---
+
+## 🚀 Derleme ve Kullanım
+
+### Derleme (Compile)
+
+```bash
+go build -o motor main.go
+
+```
+
+### Çalıştırma (Parametrik Yapı)
+
+Özel argüman yapısı sayesinde parametreleri doğrudan anahtar-değer şeklinde verebilirsiniz:
+
+```bash
+./motor port=80 router=/web/config/router.json
+
+```
+
+* **`port`**: Sunucunun dinleyeceği port (Varsayılan: `8080`)
+* **`router`**: Rota konfigürasyon dosyasının yolu (Varsayılan: `router.json`)
+---
+
+## 🔄 Hot-Reload (Kesintisiz Konfigürasyon Güncelleme)
+
+`router.json` dosyasını güncelledikten sonra sunucuyu yeniden başlatmadan anında geçerli kılmak için süreç ID'sine (PID) `SIGHUP` sinyali gönderebilirsiniz:
+
+```bash
+kill -HUP <PID>
+
+```
+
+
+
+
+
+
+## 🌟 Öne Çıkan Mimari Özellikler
+
+### Path-Only Rotalar
+
+`"/explorer": "tcp:4001"` gibi yalnızca `/` ile başlayan kurallar, `Host` başlığındaki domaini dikkate almadan istek path'inin prefix'iyle eşleşir. Örneğin `/explorer` kuralı, tüm domainlerde `/explorer` ile başlayan `/explorer`, `/explorer/page` ve `/explorer-old` path'lerine uygulanır. Aynı istek için domain'e özel bir rota da eşleşiyorsa domain'e özel rota önceliklidir; path-only rota fallback olarak kullanılır.
+
+### 1. Standart Kütüphane Reverse Proxy
+
+İstek iletimi için Go'nun `net/http/httputil.ReverseProxy` bileşeni kullanılır. Bu sayede HTTP hop-by-hop başlıkları, yanıt iletimi ve bağlantı havuzu yönetimi özel bir HTTP parser yazmadan ele alınır. `unsafe` bellek erişimi veya özel Linux sistem çağrısı kullanılmaz.
+
+### 2. `atomic.Value` ile Hot-Reload Rota Çözümleme
+
+Rota tablosu Go'nun **`atomic.Value`** yapısında tutulur. `SIGHUP` sinyaliyle yapılandırma yeniden yüklenir; geçersiz dosya yüklenirse mevcut rotalar korunur. İstekler yükleme sırasında servis edilmeye devam eder.
+
+### 3. Rota Çözümleme
+
+Host'a özel rotalar önce, path-only rotalar fallback olarak değerlendirilir. Path rotaları uzunluğa göre sıralanır; en spesifik eşleşme seçilir. Path-only rotalarda prefix, path segmenti sınırından bağımsız olarak eşleştirilir.
+
+### 4. Transfer Limiti
+
+Uygulama seviyesinde eşzamanlı bağlantı veya istek gövdesi boyutu sınırı uygulanmaz. Ağ kapasitesi ve işletim sistemi kaynakları doğal üst sınırları oluşturur.
+
+### 5. Graceful Shutdown
+
+İstek gövdesi veya upstream yanıtı için uygulama seviyesinde süre aşımı tanımlı değildir. `SIGINT` veya `SIGTERM` sinyallerinde yeni bağlantı alımı durdurulur ve aktif transferlerin tamamlanması beklenir; bu bekleme için süre sınırı yoktur. Go'nun TCP bağlantılarında `TCP_NODELAY` varsayılanı kullanılır.
+
+---

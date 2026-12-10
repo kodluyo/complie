@@ -1,4 +1,4 @@
 #!/bin/bash
 sh /complie/lib/message.sh light "TERMINAL"
 cd /complie/source/terminal
-sudo /complie/build
+sudo /complie/build "$@"

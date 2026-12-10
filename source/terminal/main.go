@@ -3,10 +3,12 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -15,6 +17,7 @@ import (
 	"github.com/gorilla/websocket"
 	. "github.com/kodluyo/sec"
 	"github.com/kodluyo/sec/gate"
+	"github.com/kodluyo/sec/ser"
 )
 
 type ResizeMessage struct {
@@ -298,14 +301,13 @@ func main() {
 
 	security := gate.NewGate(mountPath, pass)
 
-	listener, err := Listen(port)
+	srv, mux, err := ser.Listen(port)
 	if err != nil {
 		log.Fatalf("[X] listener error (%s): %v", port, err)
 	}
 
-	Write("[*] Listener aktif ", listener.Addr().String())
-	
-	mux := http.NewServeMux()
+	Write("[*] Listener aktif ", srv.Addr().String())
+
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if security.Check(w, r) {
 			return
@@ -321,9 +323,17 @@ func main() {
 		case mountPath + "/root/ws":
 			handleWS(w, r)
 		default:
-			http.NotFound(w, r)
+			writeHTTPError(w, http.StatusNotFound, "404 page not found")
 		}
 	})
 
-	log.Fatal(http.Serve(listener, mux))
+	if err := srv.Start(); err != nil {
+		log.Fatalf("[X] server error: %v", err)
+	}
+}
+
+func writeHTTPError(w http.ResponseWriter, status int, message string) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(status)
+	_, _ = io.WriteString(w, ser.ErrorPage(strconv.Itoa(status), message, "[k_] Terminal"))
 }

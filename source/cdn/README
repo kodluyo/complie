@@ -1,0 +1,42 @@
+Bu kütüphane, Go dilinde cdn sunucusu oluşturmak için kullanılanılır.
+Özellikleri,
+
+Argument("port","") -> //unixsocket path yada tcp ip:port
+Argument("path","") -> //cdn path -> on file system, örneğin /web/sites/cdn
+
+port yada path atanmazsa program önce USAGE: ekranı verir, sonra hata verip kapanır.
+
+Argument("base","/") -> //base path burada mesela gelen isteğin başından silip pathdeki yolu bulan parametre
+
+Listen() -> //dinleyici başlatır ve gelen istekleri karşılar.
+
+Argument ve Listen fonksiyonları github.com/kodluyo/sec içinde tanımlanmıştır.
+
+base=/image, path=/web/sites/cdn, port=0.0.0.0:80 şeklinde atama yapıldığında gelen istekler şu şekilde yönlendirilir.
+Log gösterme
+TIME,METHOD,IP,REQUEST,FILE
+2026-12-10 10:59:33,     GET,[10.97.0.1],/image/profile/-144953630-c20e6ef014aef16db446efa0.webp, /web/sites/cdn/profile/-144953630-c20e6ef014aef16db446efa0.webp
+
+Argument("time", "31536000") -> 1 yıl cache süresi verir. 1 yıl = 31536000 saniye
+
+Otomatik olarak gelen isteklere Cache-Control, Pragma ve Expires headerları ekler.
+Otomatik olarak gelen isteklerin mimetype ini belirler ve Content-Type headerını ekler.
+Gerekli durumlarda Cloudflare için gerekli ayarlamaları yapar.
+
+package main
+
+import (
+	"github.com/kodluyo/sec"
+	"github.com/kodluyo/sec/ser"
+	// .....
+)
+
+// Gerekli importlar ve değişkenler burada tanımlanır.
+
+func main() {
+	// HTTP sunucusunu başlatmak için gerekli kod burada yer alır.
+  	// srv, mux, err := ser.Listen(port)
+}
+
+
+// Kalan kodu yaz

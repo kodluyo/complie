@@ -1,4 +1,4 @@
 #!/bin/bash
 sh /complie/lib/message.sh light "DBMANAGER"
 cd /complie/source/dbmanager
-sudo /complie/build
+sudo /complie/build "$@"
