@@ -1008,4 +1008,4 @@ main() {
   esac
 }
 
-main "$@"mana
+main "$@"
