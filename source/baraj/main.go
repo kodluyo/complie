@@ -1114,6 +1114,8 @@ func main() {
 	port := argument("port", "1881")
 	routerFile := argument("router", "router.json")
 
+	Write("[!] TEST", routerFile)
+
 	maxConnsStr := argument("max", "4000")
 	maxConns, err := strconv.Atoi(maxConnsStr)
 	if err != nil || maxConns <= 0 {
