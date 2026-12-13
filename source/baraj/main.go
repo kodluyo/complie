@@ -20,6 +20,7 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/unix"
+	. "github.com/kodluyo/sec"
 )
 
 const (
