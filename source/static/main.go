@@ -135,8 +135,8 @@ func logCachedURLs(basePath string) {
 }
 
 func renderText(currentFile, content string, visited map[string]bool) string {
-	const openTag = "{{(("
-	const closeTag = "))}}"
+	const openTag = "<?"
+	const closeTag = "?>"
 
 	if !strings.Contains(content, openTag) {
 		return content
