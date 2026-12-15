@@ -1,0 +1,4 @@
+#!/bin/bash
+sh /complie/lib/message.sh light "CDN"
+cd /complie/source/cdn
+sudo /complie/build "$@"
