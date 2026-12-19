@@ -26,6 +26,7 @@ Sunucu Kurulumundan Hemen Sonra:
 
 + SSH Servislerinin kapatılması:
 ```
+#!/bin/bash
 systemctl stop ssh
 systemctl stop sshd
 systemctl mask ssh
