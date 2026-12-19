@@ -43,7 +43,19 @@ dpkg-reconfigure keyboard-configuration
 ### Seçimi
 setupcon
 ```
+
+```
+sudo tee /etc/default/keyboard >/dev/null <<'EOF'
+XKBMODEL="pc105"
+XKBLAYOUT="tr"
+XKBVARIANT=""
+XKBOPTIONS=""
+BACKSPACE="guess"
+EOF
+sudo dpkg-reconfigure -f noninteractive keyboard-configuration && sudo setupcon -k --force && sudo udevadm trigger --subsystem-match=input --action=change
+```
 + Türkiye Saati
 ```
+timedatectl set-timezone UTC
 timedatectl list-timezones | grep -i "Europe/Istanbul"
 ```
